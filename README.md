@@ -11,6 +11,26 @@ optimisation*. 0ass propose, l'humain décide, la machine mesure.
 
 ---
 
+## Table des matières
+
+- [Ce que 0ass ne fait pas](#ce-que-0ass-ne-fait-pas)
+- [Installation et build](#installation-et-build)
+- [Démarrage rapide](#démarrage-rapide)
+- [Générer de l'assembleur (action Assembleur)](#générer-de-lassembleur-action-assembleur)
+- [Structure des rapports](#structure-des-rapports)
+- [Dépannage des erreurs courantes](#dépannage-des-erreurs-courantes)
+- [Le profil projet : `0ass.toml`](#le-profil-projet-0ass.toml)
+- [Règles de compatibilité](#règles-de-compatibilité)
+- [Les langues](#les-langues)
+- [La mesure](#la-mesure)
+- [Les stratégies](#les-stratégies)
+- [Commandes CLI](#commandes-cli)
+- [Interface graphique](#interface-graphique)
+- [Architecture](#architecture)
+- [Licence](#licence)
+
+---
+
 ## Ce que 0ass ne fait pas
 
 | | |
@@ -20,15 +40,28 @@ optimisation*. 0ass propose, l'humain décide, la machine mesure.
 
 ---
 
-## Installation
+## Installation et build
 
 ```bash
+# Cloner le dépôt
+git clone https://github.com/darkdober4/0assembly.git
+cd 0assembly
+
+# Build en mode développement
+cargo build
+
+# Build en mode release (binaires optimisés)
 cargo build --release
-# binaires : target/release/0ass et target/release/0ass-gui
+
+# Binaires produits :
+#   target/release/0ass          (CLI)
+#   target/release/0ass-gui      (GUI)
 ```
 
-Prérequis : Rust stable (1.82+). L'interface graphique utilise `eframe`
-(`egui`) et fonctionne sous Linux, macOS et Windows.
+**Prérequis** : Rust stable 1.82+ (testé avec 1.100.0).
+
+L'interface graphique utilise `eframe` (`egui`) et fonctionne sous Linux,
+macOS et Windows.
 
 ---
 
@@ -36,21 +69,94 @@ Prérequis : Rust stable (1.82+). L'interface graphique utilise `eframe`
 
 ```bash
 cd /chemin/vers/mon/projet
-0ass init                 # écrit un 0ass.toml à compléter
-0ass scan                 # scan statique multi-langages -> rapport
-0ass gui                  # interface graphique (tableau + détail + actions)
+
+# Écrire un fichier de profil
+0ass init
+
+# Scanner le projet (ne touche à rien)
+0ass scan --project /chemin/vers/mon/projet --no-bench
+
+# Lancer l'interface graphique
+0ass gui
 ```
 
-`0ass scan` ne touche à rien : il produit un dossier de rapport **hors du
-projet** :
+---
 
-```
+## Générer de l'assembleur (action Assembleur)
+
+L'action **Assembleur** produit un fichier `.s` (assembleur x86_64) pour une
+fonction sélectionnée dans le rapport de scan.
+
+### Flux complet
+
+1. **Scanner le projet** :
+   ```bash
+   0ass scan --project /c/Users/user/Desktop/zer0gh0st --no-bench
+   ```
+   Cela crée un dossier de rapport contenant `manifest.json` avec la liste des
+   candidats (A1, A2, A3…).
+
+2. **Ouvrir l'interface graphique** :
+   ```bash
+   0ass gui
+   ```
+
+3. **Sélectionner un candidat** dans la table de gauche (ex. `format_outcome`, `status`, `bytes`).
+
+4. **Cliquer sur « Assembleur »** en haut à droite.
+
+5. **Résultat** : un fichier assembleur est écrit dans :
+   ```
+   %LOCALAPPDATA%/0ass/reports/<projet>/<date>-runN/asm/<nom>_x86_64.s
+   ```
+
+### Ce qui se passe en coulisses
+
+Pour chaque candidat, 0ass :
+
+1. Lit le fichier source et extrait la fonction
+2. Récupère tous les types (`struct`, `enum`, `trait`) nécessaires du dossier du projet
+3. Résout itérativement les fonctions et modules manquants (`git_text`, `mods`, etc.)
+4. Compile la fonction isolément avec `rustc --emit asm`
+5. Extrait le corps assembleur du symbole généré
+6. Écrit le fichier `.s` dans le dossier `asm/` du rapport
+
+### Limites connues
+
+- **Crates externes** (`anyhow`, `serde`, `tokio`, etc.) : une fonction qui
+  dépend d'une crate externe ne peut pas être compilée isolément. 0ass affiche
+  alors un message clair au lieu d'échouer en silence.
+- **Fonctions async / const / génériques** : refusées (non réécrivables en asm).
+- **Méthodes dans `impl` / `trait`** : refusées (contexte de classe).
+
+---
+
+## Structure des rapports
+
+Le dossier de rapport est créé **hors du projet analysé** :
+
+```text
 %LOCALAPPDATA%/0ass/reports/<projet>/<date>-runN/
-├── manifest.json     # format d'échange (agent, GUI, outils)
-├── summary.md        # le rapport lisible par un humain
-├── logs/
-└── asm/              # les fichiers assembleurs générés
+├── manifest.json     # format d'échange (moteur, GUI, outils externes)
+├── summary.md        # rapport lisible par un humain
+├── logs/             # journaux d'exécution
+└── asm/              # fichiers assembleurs générés (*.s)
 ```
+
+---
+
+## Dépannage des erreurs courantes
+
+| Erreur | Cause probable | Solution |
+|---|---|---|
+| `os error 2: The system cannot find the file specified.` | Chemin de fichier source incorrect ou `manifest.json` introuvable | Le chemin source est résolu via fallback (`project` → `manifest.root`). Le `manifest.json` est maintenant lu depuis `report_dir`. |
+| `E0425: cannot find type 'X'` | Type manquant dans le `gen.rs` isolé | Résolu : tous les types publics du dossier sont injectés + résolution récursive des dépendances. |
+| `E0428: the name 'X' is defined multiple times` | Même type défini dans plusieurs fichiers | Résolu : déduplication globale par nom, premier trouvé gardé. |
+| `E0609: no field 'trigger' on type &X` | Mauvais type injecté (autre fichier) | Résolu : le fichier source de la fonction est prioritaire dans l'ordre de concaténation. |
+| `E0433: cannot find module 'X'` | Module manquant (`crate::mods`, `crate::config`) | Résolu : injection itérative de `mod X { ... }` depuis le fichier `.rs` correspondant. |
+| `E0425: cannot find function 'X'` | Appel de fonction externe | Résolu : injection itérative de la définition `fn X` depuis les fichiers du projet. |
+| `dépend de crates externes` | `anyhow`, `serde`, etc. | **Limite fondamentale** : impossible dans un crate isolé. Message clair affiché. |
+| `nom de fonction inattendu : attr_any != attr_any_portable` | Suffixes `_portable` accumulés | Résolu : `strip_all_portable` appliqué des deux côtés (signature + candidat). |
 
 ---
 
@@ -80,10 +186,6 @@ test  = ["cargo test"]        # le comportement reste le même ?
 
 # [bench]
 # command = "cargo bench"
-
-# [profile]
-# linux = "perf record -g -- cargo bench"
-# macos = "xcrun xctrace record --template 'Time Profile' --launch -- cargo bench"
 ```
 
 ---
@@ -97,8 +199,7 @@ programme doit continuer de tourner.**
    programme compile sans être touché.
 2. **Repli** — un chemin portable subsiste : le binaire tourne même si le
    chemin optimisé n'est pas pris (CPU sans AVX, autre architecture, build
-   portable). Une stratégie par architecture exige une détection à l'exécution
-   (`is_x86_feature_detected!`, `#[cfg(target_arch = …)]`) **et** un repli.
+   portable).
 3. **Comportement** — les commandes de `[verify]` passent **avant** et
    **après** la réécriture. Un test qui casse, c'est un refus, pas une discussion.
 
@@ -131,8 +232,7 @@ Ajouter une langue = ajouter une entrée dans le registre (`lang.rs`).
 Trois niveaux, du plus fiable au plus informatif :
 
 1. **micro-bench** (`criterion`, banc du projet) — la référence ;
-2. **black-box** (temps du processus, entrelacé A-B-A-B) — le compromis par
-   défaut ;
+2. **black-box** (temps du processus, entrelacé A-B-A-B) — le compromis par défaut ;
 3. **profileur** (ETW, `perf`, `xctrace`) — un bonus, désactivé par défaut.
 
 Le protocole A/B entrelace les exécutions (A-B-A-B) pour annuler la dérive de
@@ -159,7 +259,7 @@ signal principal, et on n'atteint jamais l'assemblage sans mesure.
 
 ---
 
-## Commandes
+## Commandes CLI
 
 ```
 0ass init                 écrit un 0ass.toml
@@ -170,7 +270,7 @@ signal principal, et on n'atteint jamais l'assemblage sans mesure.
 
 ---
 
-## L'interface graphique
+## Interface graphique
 
 `0ass gui` ouvre une fenêtre à trois zones :
 
