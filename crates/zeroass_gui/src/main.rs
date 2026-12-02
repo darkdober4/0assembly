@@ -261,6 +261,40 @@ impl eframe::App for App {
                         self.spawn(Task::Asm { id }, "asm");
                     }
                 }
+                ui.separator();
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Changer de projet"))
+                    .on_hover_text("Choisir un autre dossier à analyser")
+                    .clicked()
+                {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        self.project = dir.clone();
+                        self.project_path = dir.to_string_lossy().to_string();
+                        self.report_root = campaign::default_report_root(&dir);
+                        self.report_dir = None;
+                        self.manifest = Manifest::new(
+                            ManifestProject {
+                                root: dir.to_string_lossy().to_string(),
+                                name: dir
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| "projet".into()),
+                                kind: String::new(),
+                                profile: None,
+                            },
+                            TargetInfo {
+                                os: std::env::consts::OS.to_string(),
+                                arch: std::env::consts::ARCH.to_string(),
+                                rustc: None,
+                                profile: "release".into(),
+                            },
+                        );
+                        self.status = format!("projet : {}", dir.display());
+                        self.selected = None;
+                        self.reload();
+                    }
+                }
+                ui.separator();
                 if ui.add_enabled(!busy, egui::Button::new("IA")).clicked() {
                     self.status = "IA non implémentée".into();
                 }
@@ -309,7 +343,7 @@ impl eframe::App for App {
                             }
                             ui.label(&c.id);
                             ui.label(&c.file);
-                            ui.label(format!("{:?}", c.status));
+                            ui.colored_label(status_color(c.status), format!("{:?}", c.status));
                         });
                     }
                 });

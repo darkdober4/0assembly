@@ -241,10 +241,17 @@ fn extract_function_asm(asm: &str, symbol: &str) -> Option<String> {
     let mut out = Vec::new();
     for line in &lines[start + 1..] {
         let t = line.trim();
-        if t.starts_with("ret") || t.starts_with(".size") || t.starts_with(".Lfunc_end") {
-            if t.starts_with("ret") {
-                out.push(line.to_string());
-            }
+        // La fin de la fonction est marquée par `.size`/`.Lfunc_end` (ou un
+        // nouveau bloc de directives). On ne s'arrête **jamais** sur `ret` :
+        // une fonction peut contenir plusieurs `ret` (plusieurs blocs).
+        if t.starts_with(".size")
+            || t.starts_with(".Lfunc_end")
+            || t.starts_with(".cfi_endproc")
+            || t.starts_with(".section")
+            || t.starts_with(".ident")
+            || t.starts_with(".globl")
+            || (t.ends_with(':') && !t.starts_with(".L"))
+        {
             break;
         }
         out.push(line.to_string());
@@ -770,71 +777,135 @@ fn rename_fn(src: &str, name: &str) -> String {
     out
 }
 
-/// Insère le wrapper assembleur + repli après la fonction.
-fn insert_wrapper(
-    _src: &str,
-    sig: &FnSig,
-    _symbol: &str,
-    arch: &str,
-    asm_name: &str,
-) -> String {
-    format!(
-        r#"{vis}{unsafe_kw}fn {name}({params}){ret} {{
-    // Corps original remplacé par l'assembleur généré
-    unimplemented!("{name} remplacé par asm")
-}}
-
-#[cfg(target_arch = "{arch}")]
-global_asm!(
-    include_str!("{asm_name}"),
-);
-
-#[cfg(not(target_arch = "{arch}"))]
-{vis}{unsafe_kw}fn {name}({params}){ret} {{
-    // Repli scalaire pour les autres architectures
-    unimplemented!("{name} repli scalaire")
-}}"#,
-        vis = sig.vis,
-        unsafe_kw = if sig.is_unsafe { "unsafe " } else { "" },
-        name = sig.name,
-        params = sig.params.join(", "),
-        ret = sig.ret,
-        asm_name = asm_name
-    )
+/// Échappe une ligne d'assembleur pour l'insérer dans un littéral Rust.
+fn asm_string_literal(line: &str) -> String {
+    let escaped = line.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
 }
 
-/// Offset de fin de fonction (byte offset après la ligne `end`).
-fn fn_end_offset(src: &str, end: usize) -> usize {
-    let mut off = 0;
-    for (i, line) in src.lines().enumerate() {
-        if i >= end {
-            break;
-        }
-        off += line.len() + 1;
+/// Convertit un corps assembleur en liste de littéraux pour `naked_asm!`.
+///
+/// Les étiquettes locales (`.L…`) sont préfixées par le symbole pour rester
+/// uniques dans l'unité de compilation (deux fonctions peuvent réutiliser
+/// `.LBB0_1`). La syntaxe est déclarée explicitement (`att_syntax`) quand le
+/// corps utilise les registres préfixés par `%`.
+fn naked_asm_block(body: &str, symbol: &str) -> String {
+    let att = body.contains('%');
+    let tag = format!(".L{symbol}_");
+    let mut out = String::new();
+    for line in body.lines() {
+        let renamed = if line.contains(".L") {
+            line.replace(".L", &tag)
+        } else {
+            line.to_string()
+        };
+        out.push_str("        ");
+        out.push_str(&asm_string_literal(&renamed));
+        out.push_str(",\n");
     }
-    off
-}
-
-/// Insère `text` à la position `at` (byte offset).
-fn insert_at(src: &str, at: usize, text: &str) -> String {
-    let mut out = String::with_capacity(src.len() + text.len());
-    out.push_str(&src[..at]);
-    out.push_str(text);
-    out.push_str(&src[at..]);
+    if att {
+        out.push_str("        options(att_syntax),\n");
+    }
     out
 }
 
-/// Réécrit la source pour une liste de fonctions générées.
-fn rewrite_all(src: &str, entries: &[GenFn], arch: &str, asm_name: &str) -> String {
-    let mut out = src.to_string();
-    let mut ordered: Vec<&GenFn> = entries.iter().collect();
-    ordered.sort_by_key(|e| fn_end_offset(src, e.end));
-    ordered.reverse();
+/// Construit le remplacement d'une fonction : repli portable (corps d'origine)
+/// + implémentation `naked_asm!` pour l'architecture courante + wrapper qui
+/// conserve la signature publique.
+fn build_replacement(entry: &GenFn, arch: &str) -> String {
+    let sig = &entry.sig;
+    let name = &entry.fn_name;
+    let symbol = &entry.symbol;
+    let params = sig.params.join(", ");
+    let args = sig.args.join(", ");
+    // Les paramètres `mut` ne sont pas admis dans une fonction `naked`.
+    let naked_params: Vec<String> = sig
+        .params
+        .iter()
+        .map(|p| p.trim().strip_prefix("mut ").unwrap_or(p.trim()).to_string())
+        .collect();
+    let naked_params = naked_params.join(", ");
+    let vis = &sig.vis;
+    // Espace après la visibilité pour ne jamais produire `pubfn`.
+    let vis_kw = if vis.is_empty() {
+        String::new()
+    } else {
+        format!("{vis} ")
+    };
+    let unsafe_kw = if sig.is_unsafe { "unsafe " } else { "" };
+    let body = &sig.body;
+    let asm = naked_asm_block(&entry.body, symbol);
 
-    for entry in ordered {
-        let end = fn_end_offset(src, entry.end);
-        let wrapper = insert_wrapper(src, &entry.sig, &entry.symbol, arch, asm_name);
-        out = insert_at(&out, end, &format!("\n\n{}", wrapper));
+    format!(
+        r#"// 0ass : repli portable (corps d'origine, inchangé) — utilisé si le chemin
+// assembleur n'est pas pris (autre architecture, build portable).
+#[cfg(not(target_arch = "{arch}"))]
+{vis_kw}{unsafe_kw}fn {name}({params}){ret} {body}
+
+// 0ass : implémentation assembleur ({arch}), générée et mesurée.
+#[cfg(target_arch = "{arch}")]
+#[allow(improper_ctypes_definitions)]
+#[unsafe(naked)]
+{unsafe_kw}extern "C" fn {symbol}({naked_params}){ret} {{
+    core::arch::naked_asm!(
+{asm}    );
+}}
+
+// 0ass : wrapper — signature publique inchangée, le reste du programme compile.
+#[cfg(target_arch = "{arch}")]
+{vis_kw}{unsafe_kw}fn {name}({params}){ret} {{
+    {symbol}({args})
+}}
+"#,
+        vis_kw = vis_kw,
+        unsafe_kw = unsafe_kw,
+        name = name,
+        params = params,
+        ret = sig.ret,
+        body = body,
+        symbol = symbol,
+        naked_params = naked_params,
+        asm = asm,
+        args = args,
+        arch = arch,
+    )
+}
+
+/// Décalage (octet) du début de la ligne `line0` (0-based).
+fn line_start(src: &str, line0: usize) -> usize {
+    let bytes = src.as_bytes();
+    let mut line = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if line == line0 {
+            return i;
+        }
+        if bytes[i] == b'\n' {
+            line += 1;
+        }
+        i += 1;
+    }
+    src.len()
+}
+
+/// Réécrit la source : chaque fonction générée est **remplacée** (jamais
+/// dupliquée) par le bloc repli + assembleur + wrapper.
+fn rewrite_all(src: &str, entries: &[GenFn], arch: &str) -> String {
+    let mut ranges: Vec<(usize, usize, &GenFn)> = entries
+        .iter()
+        .map(|e| (line_start(src, e.start), line_start(src, e.end), e))
+        .collect();
+    ranges.sort_by_key(|(s, _, _)| *s);
+    ranges.dedup_by_key(|(s, _, _)| *s);
+
+    let mut out = src.to_string();
+    // De la fin vers le début : les décalages précédents restent valides.
+    for (start, end, entry) in ranges.into_iter().rev() {
+        if start >= end || end > out.len() {
+            continue;
+        }
+        let block = build_replacement(entry, arch);
+        out.replace_range(start..end, &block);
     }
     out
 }
@@ -845,17 +916,25 @@ fn rewrite_all(src: &str, entries: &[GenFn], arch: &str, asm_name: &str) -> Stri
 
 /// Lance `cargo build --release` en lisant stderr en temps réel
 /// pour compter les crates compilées et envoyer la progression.
+#[allow(dead_code)]
 fn run_cargo_build_with_progress(
     tmp_dir: &Path,
+    target_dir: Option<&Path>,
     progress: Option<Arc<Mutex<Vec<String>>>>,
 ) -> Result<(std::process::ExitStatus, String)> {
     use std::io::{BufRead, BufReader};
 
-    let mut child = std::process::Command::new("cargo")
-        .args(["build", "--release"])
+    let mut cmd = std::process::Command::new("cargo");
+    cmd.args(["build", "--release"])
         .current_dir(tmp_dir)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    // Réutiliser le cache de compilation du projet analysé (évite de
+    // recompiler les 372 dépendances à chaque fois).
+    if let Some(td) = target_dir {
+        cmd.env("CARGO_TARGET_DIR", td);
+    }
+    let mut child = cmd
         .spawn()
         .with_context(|| "cargo introuvable pour la compilation du crate entier")?;
 
@@ -898,6 +977,7 @@ fn run_cargo_build_with_progress(
 
 /// Lit le nom du package depuis le Cargo.toml d'un projet.
 /// Approche dynamique : pas de nom en dur, on lit le vrai fichier.
+#[allow(dead_code)]
 fn read_package_name(crate_root: &Path) -> Result<String> {
     let cargo_toml = crate_root.join("Cargo.toml");
     let content = std::fs::read_to_string(&cargo_toml)
@@ -928,8 +1008,15 @@ fn find_cargo_root(file_rel: &str, project_root: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Génère l'assembleur d'une fonction en compilant tout le crate analysé.
-/// Utilisé quand la compilation isolée échoue à cause de dépendances externes.
+/// Génère l'assembleur d'une fonction en la compilant **dans son propre crate**.
+///
+/// La compilation isolée échoue dès que la fonction dépend du reste du crate
+/// (modules, types, helpers privés). Un crate *wrapper* externe, lui, ne voit
+/// que les items publics et au bon chemin — d'où des échecs. La méthode
+/// robuste : injecter temporairement un `#[no_mangle] extern "C"` contenant
+/// **le corps d'origine** dans le fichier de la fonction (donc avec tous ses
+/// imports et types en portée), compiler le crate avec `--emit asm`, extraire
+/// le symbole, puis **restaurer** le fichier.
 fn generate_asm_via_whole_crate(
     project: &Path,
     manifest: &Manifest,
@@ -937,182 +1024,174 @@ fn generate_asm_via_whole_crate(
     sig: &FnSig,
     progress: Option<Arc<Mutex<Vec<String>>>>,
 ) -> Result<String> {
-    use std::fs::{self, File};
-    use std::io::Write;
-
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "0ass-whole-crate-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&tmp_dir);
-    fs::create_dir_all(&tmp_dir)
-        .with_context(|| format!("création du dossier temporaire : {}", tmp_dir.display()))?;
-
-    // Trouver le dossier contenant Cargo.toml en remontant depuis le fichier source
+    let src_path = if project.join(&candidate.file).is_file() {
+        project.join(&candidate.file)
+    } else {
+        let from_manifest = PathBuf::from(&manifest.project.root).join(&candidate.file);
+        if from_manifest.is_file() {
+            from_manifest
+        } else {
+            project.join(&candidate.file)
+        }
+    };
     let crate_root = find_cargo_root(&candidate.file, project)
         .ok_or_else(|| anyhow!("aucun Cargo.toml trouvé pour {}", candidate.file))?;
-    let crate_path = crate_root
-        .display()
-        .to_string()
-        .replace('\\', "/");
-    // Lire le nom du package depuis le Cargo.toml du projet analysé
-    let pkg_name = read_package_name(&crate_root)?;
 
-    send_progress(progress.clone(), "Préparation du crate wrapper...");
+    let original = std::fs::read_to_string(&src_path)
+        .with_context(|| format!("lecture de {}", src_path.display()))?;
 
-    // ── Cargo.toml du wrapper ──
-    let wrapper_cargo = format!(
-        r#"[package]
-name = "zer0gh0st-asm-wrapper"
-version = "0.1.0"
-edition = "2021"
+    let base = base_name_from_sig(sig);
+    let symbol = format!("{base}_0ass_asm");
 
-[dependencies]
-{pkg_name} = {{ path = "{crate_path}" }}"#,
-        pkg_name = pkg_name,
-        crate_path = crate_path
+    // Shim : le corps d'origine, compilé dans son module (items privés inclus).
+    let shim = format!(
+        "\n\n// 0ass (temporaire) : shim d'extraction asm, retiré après compilation.\n\
+         #[allow(dead_code, unused_imports, unused_variables, improper_ctypes_definitions)]\n\
+         #[no_mangle]\n\
+         #[inline(never)]\n\
+         pub {}extern \"C\" fn {symbol}({params}){ret} {body}\n",
+        if sig.is_unsafe { "unsafe " } else { "" },
+        symbol = symbol,
+        params = sig.params.join(", "),
+        ret = sig.ret,
+        body = sig.body,
     );
-    fs::write(tmp_dir.join("Cargo.toml"), &wrapper_cargo)?;
+    std::fs::write(&src_path, format!("{original}{shim}"))
+        .with_context(|| format!("écriture du shim dans {}", src_path.display()))?;
 
-    // ── src/lib.rs du wrapper ──
-    // On extrait les noms et types des paramètres depuis sig.params.
-    let params_decl: Vec<String> = sig
-        .params
-        .iter()
-        .map(|p| {
-            let colon = p.find(':').unwrap_or(p.len());
-            let name = p[..colon].trim();
-            let ty = p[colon + 1..].trim();
-            format!("{}: {}", name, ty)
-        })
-        .collect();
+    // Quoi qu'il arrive, on restaure le fichier d'origine.
+    let outcome = build_crate_and_extract(&crate_root, &symbol, &candidate.fn_name, progress);
+    let _ = std::fs::write(&src_path, &original);
+    outcome
+}
 
-    let params_call: Vec<String> = sig
-        .params
-        .iter()
-        .map(|p| {
-            let colon = p.find(':').unwrap_or(p.len());
-            let name = p[..colon].trim();
-            name.to_string()
-        })
-        .collect();
-
-    let ret = if sig.ret.is_empty() {
-        String::new()
-    } else {
-        sig.ret.clone()
-    };
-
-    let wrapper_lib = format!(
-        r#"use {pkg_name}::*;
-
-#[no_mangle]
-pub fn {base}({params}){ret} {{
-    {pkg_name}::{fn_name}(({args}))
-}}"#,
-        pkg_name = pkg_name,
-        base = base_name_from_sig(sig),
-        params = params_decl.join(", "),
-        ret = ret,
-        fn_name = candidate.fn_name,
-        args = params_call.join(", ")
+/// Compile le crate (`--lib`, puis `--bins`) avec `--emit asm` et extrait le
+/// corps du symbole demandé.
+fn build_crate_and_extract(
+    crate_root: &Path,
+    symbol: &str,
+    fn_name: &str,
+    progress: Option<Arc<Mutex<Vec<String>>>>,
+) -> Result<String> {
+    send_progress(
+        progress.clone(),
+        "Compilation du crate pour extraire l'assembleur (cargo rustc --emit asm)...",
     );
-
-    fs::create_dir_all(tmp_dir.join("src"))?;
-    fs::write(tmp_dir.join("src").join("lib.rs"), &wrapper_lib)?;
-
-    send_progress(progress.clone(), &format!("Compilation du crate entier (cargo build --release)..."));
-    let (build_status, build_stderr) = run_cargo_build_with_progress(&tmp_dir, progress.clone())?;
-    if !build_status.success() {
-        bail!(
-            "échec de la compilation du crate entier pour {} : {}",
-            candidate.fn_name,
-            build_stderr
-        );
+    let mut last_err: Option<anyhow::Error> = None;
+    for target in [&["--lib"][..], &["--bins"][..]] {
+        match build_and_extract_once(crate_root, symbol, fn_name, target) {
+            Ok(body) => return Ok(body),
+            Err(e) => last_err = Some(e),
+        }
     }
+    Err(last_err.unwrap_or_else(|| anyhow!("extraction impossible pour {symbol}")))
+}
 
-    send_progress(progress.clone(), "Génération de l'assembleur (cargo rustc --emit asm)...");
+fn build_and_extract_once(
+    crate_root: &Path,
+    symbol: &str,
+    fn_name: &str,
+    target: &[&str],
+) -> Result<String> {
+    let mut args: Vec<&str> = vec!["rustc"];
+    args.extend_from_slice(target);
+    args.extend_from_slice(&["--release", "--", "--emit", "asm"]);
 
-    // ── Génération de l'asm ──
-    let asm_output = std::process::Command::new("cargo")
-        .args([
-            "rustc",
-            "--release",
-            "--",
-            "--emit",
-            "asm",
-        ])
-        .current_dir(&tmp_dir)
+    let mut cmd = std::process::Command::new("cargo");
+    cmd.args(&args)
+        .current_dir(crate_root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let out = cmd
         .output()
-        .with_context(|| "cargo rustc introuvable")?;
-    if !asm_output.status.success() {
-        let stderr = String::from_utf8_lossy(&asm_output.stderr);
-        bail!(
-            "échec de la génération asm du crate entier pour {} : {}",
-            candidate.fn_name,
-            stderr.lines().take(10).collect::<Vec<_>>().join("\n")
-        );
+        .with_context(|| "cargo introuvable pour compiler le crate")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let tail: Vec<&str> = stderr.lines().rev().take(15).collect();
+        let tail = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+        bail!("échec de la compilation du crate pour {fn_name} :\n{tail}");
     }
 
-    // ── Trouver le fichier .s généré ──
-    let asm_file = find_asm_file(&tmp_dir, &pkg_name)?;
-    let asm_text = fs::read_to_string(&asm_file)
+    let target_dir = cargo_target_dir(crate_root).unwrap_or_else(|| crate_root.join("target"));
+    let asm_file = find_asm_with_symbol(&target_dir, symbol)
+        .ok_or_else(|| anyhow!("symbole {symbol} introuvable dans l'asm du crate"))?;
+    let asm_text = std::fs::read_to_string(&asm_file)
         .with_context(|| format!("lecture de {}", asm_file.display()))?;
+    extract_symbol_from_asm(&asm_text, symbol)
+        .ok_or_else(|| anyhow!("corps assembleur introuvable pour {symbol}"))
+}
 
-    // ── Extraire le symbole #[no_mangle] ──
-    let symbol_name = base_name_from_sig(sig);
-    let body = extract_symbol_from_asm(&asm_text, &symbol_name)
-        .ok_or_else(|| {
-            anyhow!(
-                "symbole {} non trouvé dans l'asm du crate entier",
-                symbol_name
-            )
-        })?;
+/// Répertoire `target` du crate (via `cargo metadata`).
+fn cargo_target_dir(crate_root: &Path) -> Option<PathBuf> {
+    let out = std::process::Command::new("cargo")
+        .args(["metadata", "--format-version", "1", "--no-deps"])
+        .current_dir(crate_root)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    v.get("target_directory")
+        .and_then(|t| t.as_str())
+        .map(PathBuf::from)
+}
 
-    Ok(body)
+/// Cherche, sous le répertoire `target`, le fichier `.s` contenant le symbole.
+///
+/// Selon le projet et la configuration, rustc peut écrire l'asm dans
+/// `target/<profil>/deps/`, `target/<profil>/`, ou même dans
+/// `target/<profil>/build/<crate>/<hash>/out/` : on parcourt donc récursivement.
+fn find_asm_with_symbol(target_dir: &Path, symbol: &str) -> Option<PathBuf> {
+    let needle = format!("\n{symbol}:");
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    collect_asm_files(target_dir, &mut candidates, 0);
+    // Les fichiers les plus récents d'abord.
+    candidates.sort_by_key(|p| {
+        std::cmp::Reverse(
+            p.metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        )
+    });
+    for path in candidates {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if text.contains(&needle) || text.starts_with(&format!("{symbol}:")) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// Collecte récursivement les fichiers `.s` (hors `incremental`).
+fn collect_asm_files(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    if depth > 6 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let path = e.path();
+        if path.is_dir() {
+            if path.file_name().map(|n| n == "incremental").unwrap_or(false) {
+                continue;
+            }
+            collect_asm_files(&path, out, depth + 1);
+        } else if path.extension().map(|x| x == "s").unwrap_or(false) {
+            out.push(path);
+        }
+    }
 }
 
 /// Extrait le nom de base d'une fonction depuis sa signature.
 fn base_name_from_sig(sig: &FnSig) -> String {
     sig.name.strip_suffix("_portable").unwrap_or(&sig.name).to_string()
-}
-
-/// Trouve le fichier .s généré par cargo rustc --emit asm.
-/// Cherche spécifiquement le fichier du wrapper (nom contenant le package).
-fn find_asm_file(tmp_dir: &Path, pkg_name: &str) -> Result<PathBuf> {
-    // D'abord chercher un fichier contenant le nom du package (le wrapper)
-    for subdir in ["target/release/deps", "target/release"] {
-        let dir = tmp_dir.join(subdir);
-        if let Ok(rd) = fs::read_dir(&dir) {
-            for e in rd.flatten() {
-                let path = e.path();
-                if let Some(ext) = path.extension() {
-                    if ext == "s" || ext == "o" {
-                        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                            if name.contains(pkg_name) || name.contains("wrapper") {
-                                return Ok(path);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    // Fallback : premier fichier .s ou .o trouvé
-    for subdir in ["target/release/deps", "target/release"] {
-        let dir = tmp_dir.join(subdir);
-        if let Ok(rd) = fs::read_dir(&dir) {
-            for e in rd.flatten() {
-                let path = e.path();
-                if path.extension().map(|x| x == "s").unwrap_or(false)
-                    || path.extension().map(|x| x == "o").unwrap_or(false)
-                {
-                    return Ok(path);
-                }
-            }
-        }
-    }
-    bail!("aucun fichier .s trouvé dans le crate entier pour {}", pkg_name)
 }
 
 /// Extrait le corps assembleur d'un symbole donné depuis le texte asm.
@@ -1123,11 +1202,15 @@ fn extract_symbol_from_asm(asm: &str, symbol: &str) -> Option<String> {
     let mut out = Vec::new();
     for line in &lines[start + 1..] {
         let t = line.trim();
-        if t.starts_with(".size") || t.starts_with(".ident") || t.starts_with(".section") {
-            break;
-        }
-        if t.starts_with("ret") {
-            out.push(line.to_string());
+        // Fin de fonction uniquement : on garde tous les `ret` (plusieurs blocs).
+        if t.starts_with(".size")
+            || t.starts_with(".Lfunc_end")
+            || t.starts_with(".cfi_endproc")
+            || t.starts_with(".ident")
+            || t.starts_with(".section")
+            || t.starts_with(".globl")
+            || (t.ends_with(':') && !t.starts_with(".L"))
+        {
             break;
         }
         out.push(line.to_string());
@@ -1254,12 +1337,10 @@ fn gen_entry(
     let mut attempt = 0usize;
     loop {
         attempt += 1;
+        // Trop de dépendances pour l'injection isolée : on bascule sur la
+        // compilation du crate entier (traitement après la boucle).
         if attempt > 50 {
-            bail!(
-                "la fonction {} ne se compile pas isolément : trop de dépendances non résolues \
-                 (50 tentatives)",
-                candidate.fn_name
-            );
+            break;
         }
         let tmp = std::env::temp_dir().join(format!("0ass-asm-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1286,10 +1367,11 @@ fn gen_entry(
             .with_context(|| "rustc introuvable : installe Rust pour générer l'assembleur")?;
         if output.status.success() {
             compiled_asm = Some(std::fs::read_to_string(&gen_s)?);
+            let _ = std::fs::remove_dir_all(&tmp);
             break;
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
-        // Essayer d'abord de résoudre les modules/fonctions internes
+        // Essayer d'abord de résoudre les modules/fonctions internes.
         let mut resolved = false;
         if let Some(missing) = extract_missing_function(&stderr) {
             if let Some(dir) = src_path.parent() {
@@ -1297,7 +1379,6 @@ fn gen_entry(
                     standalone.push_str("\n\n");
                     standalone.push_str(&fn_def);
                     resolved = true;
-                    continue;
                 }
             }
         }
@@ -1312,63 +1393,56 @@ fn gen_entry(
                 }
             }
         }
+        let _ = std::fs::remove_dir_all(&tmp);
         if resolved {
             continue;
         }
-        // Si rien n'a été résolu, fallback : compiler tout le crate avec Cargo
-        // (gère anyhow, serde, tokio, etc. qui ne peuvent pas être injectées)
-        if !resolved {
-            let _ = std::fs::remove_dir_all(&tmp);
-            let body = generate_asm_via_whole_crate(project, manifest, candidate, &sig, progress.clone())?;
-            let calls = collect_calls(&body);
+        // Rien à résoudre : on passe au crate entier.
+        break;
+    }
 
-            let entry = GenFn {
-                fn_name: base_name.clone(),
-                symbol: base_name_from_sig(&sig),
-                body: body.clone(),
-                start,
-                end,
-                sig: sig.clone(),
-            };
-            out.push(entry.clone());
-
-            if !calls.is_empty() {
-                for c in calls {
-                    let sub = manifest
-                        .candidates
-                        .iter()
-                        .find(|cand| cand.fn_name == c && cand.lang == "rust")
-                        .cloned();
-                    if let Some(sub) = sub {
-                        gen_entry(project, manifest, &sub, visited, out, progress.clone())?;
-                    }
+    // ── Chemin A : compilation isolée réussie ──
+    if let Some(asm_text) = compiled_asm {
+        let body = extract_function_asm(&asm_text, &symbol)
+            .ok_or_else(|| anyhow!("corps assembleur introuvable pour {symbol}"))?;
+        let calls = collect_calls(&body);
+        let entry = GenFn {
+            fn_name: base_name.clone(),
+            symbol: symbol.clone(),
+            body: body.clone(),
+            start,
+            end,
+            sig: sig.clone(),
+        };
+        out.push(entry.clone());
+        if !calls.is_empty() {
+            for c in calls {
+                let sub = manifest
+                    .candidates
+                    .iter()
+                    .find(|cand| cand.fn_name == c && cand.lang == "rust")
+                    .cloned();
+                if let Some(sub) = sub {
+                    gen_entry(project, manifest, &sub, visited, out, progress.clone())?;
                 }
             }
-            return Ok(entry);
         }
-        let _ = std::fs::remove_dir_all(&tmp);
-        bail!(
-            "la fonction {} ne se compile pas isolément (elle dépend probablement du reste \
-             du crate) : {}",
-            candidate.fn_name,
-            stderr.lines().take(8).collect::<Vec<_>>().join("\n")
-        );
+        send_progress(progress.clone(), &format!("✓ {} généré", candidate.fn_name));
+        return Ok(entry);
     }
-    let asm_text = compiled_asm.ok_or_else(|| anyhow!("échec de compilation"))?;
-    let body = extract_function_asm(&asm_text, &symbol)
-        .ok_or_else(|| anyhow!("corps assembleur introuvable pour {symbol}"))?;
-    let calls = collect_calls(&body);
 
+    // ── Chemin B : fallback, compilation du crate entier (items privés inclus) ──
+    let body = generate_asm_via_whole_crate(project, manifest, candidate, &sig, progress.clone())?;
+    let calls = collect_calls(&body);
     let entry = GenFn {
         fn_name: base_name.clone(),
-        symbol: symbol.clone(),
+        symbol: format!("{}_0ass_asm", base_name),
         body: body.clone(),
         start,
         end,
         sig: sig.clone(),
     };
     out.push(entry.clone());
-
     if !calls.is_empty() {
         for c in calls {
             let sub = manifest
@@ -1395,9 +1469,36 @@ pub fn is_rewritable(
     let start = start_line.saturating_sub(1);
     let end = end_line.min(lines.len());
     let fn_text = lines[start..end].join("\n");
+    // Les fonctions de test ne sont pas compilées en release : leur conversion
+    // en assembleur n'a aucun sens (et casse la compilation du shim).
+    if is_test_fn(&lines, start) {
+        return false;
+    }
     parse_fn(&fn_text)
         .map(|sig| !sig.is_async && !sig.is_const && !sig.is_generic)
         .unwrap_or(false)
+}
+
+/// Détecte une fonction de test via ses attributs (`#[test]`, `#[cfg(test)]`,
+/// `#[tokio::test]`…) placés juste avant la définition.
+fn is_test_fn(lines: &[&str], start: usize) -> bool {
+    let mut i = start;
+    while i > 0 {
+        i -= 1;
+        let t = lines[i].trim();
+        if t.is_empty() || t.starts_with("///") || t.starts_with("//") {
+            continue;
+        }
+        if t.starts_with("#[") {
+            let lower = t.to_ascii_lowercase();
+            if lower.contains("test") || lower.contains("bench") {
+                return true;
+            }
+            continue;
+        }
+        break;
+    }
+    false
 }
 
 pub fn generate(project: &Path, report_dir: &Path, id: &str) -> Result<AsmOutcome> {
@@ -1451,7 +1552,7 @@ fn generate_inner(project: &Path, report_dir: &Path, id: &str, write_source: boo
         Some(progress),
     )?;
 
-    let modified = rewrite_all(&src_norm, &entries, &arch, &asm_name);
+    let modified = rewrite_all(&src_norm, &entries, &arch);
 
     if write_source {
         if let Some(parent) = src_path.parent() {
@@ -1535,5 +1636,64 @@ mod tests {
     fn extract_missing_modules_parses_stderr() {
         let stderr = "error[E0433]: cannot find `mods` in the crate root\n";
         assert_eq!(extract_missing_modules(stderr), vec!["mods".to_string()]);
+    }
+
+    #[test]
+    fn extraction_keeps_all_return_blocks() {
+        let asm = "sym:\n\tjne .LBB0_2\n\txorl %eax, %eax\n\tretq\n.LBB0_2:\n\tmovq $1, %rax\n\tretq\n.size sym, .-sym\n";
+        let body = extract_function_asm(asm, "sym").unwrap();
+        assert!(body.contains(".LBB0_2"), "{body}");
+        assert_eq!(body.matches("retq").count(), 2, "{body}");
+        assert!(!body.contains(".size"), "{body}");
+    }
+
+    #[test]
+    fn naked_block_uniquifies_labels_and_flags_att() {
+        let block =
+            naked_asm_block("\tje .LBB0_1\n\txorl %eax, %eax\n.LBB0_1:\n\tretq", "foo_0ass_asm");
+        assert!(block.contains(".Lfoo_0ass_asm_BB0_1"), "{block}");
+        assert!(block.contains("options(att_syntax)"), "{block}");
+    }
+
+    #[test]
+    fn line_start_is_byte_accurate_with_crlf() {
+        // a \r \n b b \r \n c c c \r \n
+        let src = "a\r\nbb\r\nccc\r\n";
+        assert_eq!(line_start(src, 0), 0);
+        assert_eq!(line_start(src, 1), 3);
+        assert_eq!(line_start(src, 2), 7);
+    }
+
+    #[test]
+    fn replacement_is_well_formed_and_has_no_pubfn() {
+        let sig = parse_fn("pub fn f(a: i32) -> i32 { a + 1 }").unwrap();
+        let entry = GenFn {
+            fn_name: "f".into(),
+            symbol: "f_0ass_asm".into(),
+            body: "\tmovl %edi, %eax\n\tretq".into(),
+            start: 0,
+            end: 1,
+            sig,
+        };
+        let out = build_replacement(&entry, "x86_64");
+        assert!(!out.contains("pubfn"), "{out}");
+        assert!(out.contains("pub fn f("), "{out}");
+        assert!(out.contains("#[unsafe(naked)]"), "{out}");
+        assert!(out.contains("core::arch::naked_asm!"), "{out}");
+        assert!(out.contains("f_0ass_asm(a)"), "{out}");
+        assert!(out.contains("#[cfg(not(target_arch = \"x86_64\"))]"), "{out}");
+    }
+
+    #[test]
+    fn test_functions_are_not_rewritable() {
+        let src = "#[test]\nfn t() { let mut x = 0; for i in 0..3 { x += i; } }\n\npub fn f() { let mut x = 0; for i in 0..3 { x += i; } }\n";
+        assert!(!is_rewritable("t", 2, 2, src), "la fonction de test doit être exclue");
+        assert!(is_rewritable("f", 4, 4, src), "la fonction normale doit rester");
+    }
+
+    #[test]
+    fn cfg_test_attribute_is_detected() {
+        let src = "#[cfg(test)]\nfn helper() { let mut x = 0; for i in 0..3 { x += i; } }\n";
+        assert!(is_test_fn(&src.lines().collect::<Vec<_>>(), 1));
     }
 }
