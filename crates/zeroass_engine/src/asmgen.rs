@@ -1025,6 +1025,31 @@ fn resolve_source_path(project: &Path, manifest_root: &str, file_rel: &str) -> O
     None
 }
 
+/// Marqueur d'identification du shim temporaire d'extraction.
+const SHIM_MARKER: &str = "// 0ass (temporaire) : shim d'extraction asm";
+
+/// Retire un shim d'extraction éventuellement présent dans une source
+/// (idempotent : sans shim, la source est renvoyée inchangée). On retire les
+/// deux sauts de ligne insérés avant le shim, sans toucher au reste : les fins
+/// de ligne (CRLF/LF) du fichier d'origine sont préservées à l'octet près.
+fn strip_shim(src: &str) -> String {
+    match src.find(SHIM_MARKER) {
+        Some(pos) => {
+            let bytes = src.as_bytes();
+            let mut cut = pos;
+            for _ in 0..2 {
+                if cut > 0 && bytes[cut - 1] == b'\n' {
+                    cut -= 1;
+                } else {
+                    break;
+                }
+            }
+            src[..cut].to_string()
+        }
+        None => src.to_string(),
+    }
+}
+
 /// Génère l'assembleur d'une fonction en la compilant **dans son propre crate**.
 ///
 /// La compilation isolée échoue dès que la fonction dépend du reste du crate
@@ -1058,8 +1083,11 @@ fn generate_asm_via_whole_crate(
         )
     })?;
 
-    let original = std::fs::read_to_string(&src_path)
+    let raw = std::fs::read_to_string(&src_path)
         .with_context(|| format!("lecture de {}", src_path.display()))?;
+    // Auto-réparation : retirer un éventuel shim laissé par une exécution
+    // interrompue (sinon la compilation échoue sur un symbole dupliqué).
+    let original = strip_shim(&raw);
 
     let base = base_name_from_sig(sig);
     let symbol = format!("{base}_0ass_asm");
@@ -1135,8 +1163,12 @@ fn build_and_extract_once(
     }
 
     let target_dir = cargo_target_dir(crate_root).unwrap_or_else(|| crate_root.join("target"));
-    let asm_file = find_asm_with_symbol(&target_dir, symbol)
-        .ok_or_else(|| anyhow!("symbole {symbol} introuvable dans l'asm du crate"))?;
+    let asm_file = find_asm_with_symbol(&target_dir, symbol).ok_or_else(|| {
+        anyhow!(
+            "symbole {symbol} introuvable dans l'asm du crate (recherché sous {})",
+            target_dir.display()
+        )
+    })?;
     let asm_text = std::fs::read_to_string(&asm_file)
         .with_context(|| format!("lecture de {}", asm_file.display()))?;
     extract_symbol_from_asm(&asm_text, symbol)
@@ -1700,5 +1732,13 @@ mod tests {
     fn cfg_test_attribute_is_detected() {
         let src = "#[cfg(test)]\nfn helper() { let mut x = 0; for i in 0..3 { x += i; } }\n";
         assert!(is_test_fn(&src.lines().collect::<Vec<_>>(), 1));
+    }
+
+    #[test]
+    fn strip_shim_restores_bytes_exactly() {
+        let original = "pub fn f() -> u32 {\r\n    1\r\n}\r\n";
+        let with_shim = format!("{original}\n\n{SHIM_MARKER} x\n#[no_mangle]\npub extern \"C\" fn f() {{}}\n");
+        assert_eq!(strip_shim(&with_shim), original, "CRLF doit être préservé");
+        assert_eq!(strip_shim(original), original, "sans shim, inchangé");
     }
 }

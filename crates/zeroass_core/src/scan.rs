@@ -339,10 +339,10 @@ fn find_functions(masked: &str, language: &LangProfile) -> Vec<FnDef> {
             if lang::RESERVED_NAMES.contains(&name.as_str()) {
                 continue;
             }
-            // Fonctions déjà renommées par une génération précédente (`<nom>_portable` :
-            // repli portable écrit par le moteur) : ce sont des artefacts du processus,
-            // pas des candidats à optimiser.
-            if name.ends_with("_portable") {
+            // Artefacts laissés par une génération précédente : `<nom>_portable`
+            // (repli portable) et `<nom>_0ass_asm` (implémentation assembleur) ne
+            // sont pas des candidats à optimiser.
+            if name.ends_with("_portable") || name.ends_with("_0ass_asm") {
                 continue;
             }
             let line = masked[..name_match.start()].lines().count();
