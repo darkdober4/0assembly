@@ -76,6 +76,9 @@ pub struct GenFn {
     pub symbol: String,
     /// Corps assembleur (instructions + ret).
     pub body: String,
+    /// Données référencées (pool de constantes : chaînes, tables de saut…),
+    /// extraites séparément pour être émises via `global_asm!`.
+    pub data: String,
     /// Bornes de la fonction dans la source (0-based, end exclusive).
     pub start: usize,
     pub end: usize,
@@ -230,6 +233,14 @@ fn matching_paren(s: &str, open: usize) -> Option<usize> {
     None
 }
 
+/// Directive de métadonnées (déroulement / debug) à **ne pas** recopier dans un
+/// bloc `naked_asm!` : les cadres SEH (`.seh_*`) et CFI (`.cfi_*`) émis par
+/// rustc pour la fonction d'origine seraient non fermés et feraient échouer
+/// l'assembleur (« Unfinished frame! »).
+fn is_meta_directive(t: &str) -> bool {
+    t.starts_with(".seh_") || t.starts_with(".cfi_") || t.starts_with(".loc")
+}
+
 /// Extrait le corps assembleur d'un symbole.
 fn extract_function_asm(asm: &str, symbol: &str) -> Option<String> {
     let needle = format!("{symbol}:");
@@ -246,13 +257,16 @@ fn extract_function_asm(asm: &str, symbol: &str) -> Option<String> {
         // une fonction peut contenir plusieurs `ret` (plusieurs blocs).
         if t.starts_with(".size")
             || t.starts_with(".Lfunc_end")
-            || t.starts_with(".cfi_endproc")
             || t.starts_with(".section")
             || t.starts_with(".ident")
             || t.starts_with(".globl")
             || (t.ends_with(':') && !t.starts_with(".L"))
         {
             break;
+        }
+        // On saute les métadonnées de déroulement / debug (cadre non fermé sinon).
+        if is_meta_directive(t) {
+            continue;
         }
         out.push(line.to_string());
     }
@@ -261,6 +275,231 @@ fn extract_function_asm(asm: &str, symbol: &str) -> Option<String> {
     } else {
         Some(out.join("\n"))
     }
+}
+
+/// Cibles brutes des instructions `call` d'un corps assembleur.
+fn call_targets(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in body.lines() {
+        let t = line.trim();
+        let Some(rest) = t.strip_prefix("call") else {
+            continue;
+        };
+        // `callq`, `call` puis l'opérande.
+        let rest = rest.trim_start_matches('q').trim();
+        let sym = rest
+            .trim_start_matches('*')
+            .split(|c: char| c.is_whitespace() || c == '@' || c == '(')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !sym.is_empty() && !out.iter().any(|x| x == sym) {
+            out.push(sym.to_string());
+        }
+    }
+    out
+}
+
+/// Assemble le corps et, transitivement, les définitions des symboles appelés
+/// qui existent dans le **même** fichier `.s` (monomorphisations, drop glue,
+/// closures…). Renvoie le code réuni et la liste des appels restés externes.
+fn gather_local_closure(asm_text: &str, body: &str) -> (String, Vec<String>) {
+    use std::collections::HashSet;
+    let mut code = String::from(body);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut queue: Vec<String> = call_targets(body);
+    while let Some(sym) = queue.pop() {
+        if !seen.insert(sym.clone()) {
+            continue;
+        }
+        if let Some(b) = extract_symbol_from_asm(asm_text, &sym) {
+            for t in call_targets(&b) {
+                if !seen.contains(&t) {
+                    queue.push(t);
+                }
+            }
+            code.push('\n');
+            code.push_str(&b);
+        }
+    }
+    // Symboles définis dans le code réuni.
+    let mut defined: HashSet<String> = HashSet::new();
+    for line in code.lines() {
+        if let Some(name) = line.trim().strip_suffix(':') {
+            if !name.starts_with('.') {
+                defined.insert(name.to_string());
+            }
+        }
+    }
+    let external: Vec<String> = call_targets(&code)
+        .into_iter()
+        .filter(|c| !defined.contains(c))
+        .collect();
+    (code, external)
+}
+
+/// Appels externes autorisés (bibliothèque C / runtime) : résolus à l'édition
+/// de liens, ils ne bloquent pas la conversion.
+fn is_allowed_external(sym: &str) -> bool {
+    const ALLOWED: &[&str] = &[
+        "memcpy",
+        "memset",
+        "memmove",
+        "memcmp",
+        "bcmp",
+        "__rust_probestack",
+        "__chkstk",
+        "__chkstk_ms",
+        "_alloca",
+        "_Unwind_Resume",
+    ];
+    ALLOWED.contains(&sym)
+}
+
+fn is_label_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'.'
+}
+
+/// Labels `.L…` référencés dans un texte asm (approximation lexicale).
+fn referenced_labels(text: &str) -> Vec<String> {
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 2 < b.len() {
+        if b[i] == b'.' && b[i + 1] == b'L' && is_label_char(b[i + 2]) {
+            let start = i;
+            let mut j = i + 2;
+            while j < b.len() && is_label_char(b[j]) {
+                j += 1;
+            }
+            out.push(text[start..j].to_string());
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Labels `.L…` définis (ligne `label:`) dans un texte asm.
+fn defined_labels(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(name) = t.strip_suffix(':') {
+            if name.starts_with(".L") && !name.contains(' ') && name.len() > 2 {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Extrait la définition d'un label (section + bloc de données) d'un asm complet.
+fn extract_label_block(asm: &str, label: &str) -> Option<String> {
+    let lines: Vec<&str> = asm.lines().collect();
+    let idx = lines.iter().position(|l| l.trim() == format!("{label}:"))?;
+    // Section courante : dernière directive `.section` avant le label.
+    let mut section = String::new();
+    for l in (0..idx).rev() {
+        let t = lines[l].trim();
+        if t.starts_with(".section") {
+            section = t.to_string();
+            break;
+        }
+        if t.starts_with(".text") {
+            break;
+        }
+    }
+    let mut block = String::new();
+    for (k, l) in lines.iter().enumerate().skip(idx) {
+        let t = l.trim();
+        if k > idx
+            && (t.ends_with(':')
+                || t.starts_with(".size")
+                || t.starts_with(".section")
+                || t.starts_with(".globl")
+                || t.starts_with(".ident")
+                || t.starts_with(".def")
+                || t.starts_with(".text")
+                || t.starts_with(".seh_")
+                || t.starts_with(".cfi_")
+                || t.starts_with(".loc")
+                || t.starts_with(".scl")
+                || t.starts_with(".type")
+                || t.starts_with(".endef"))
+        {
+            break;
+        }
+        block.push_str(l);
+        block.push('\n');
+    }
+    let mut out = String::new();
+    if !section.is_empty() {
+        out.push_str(&section);
+        out.push('\n');
+    }
+    out.push_str(&block);
+    Some(out)
+}
+
+/// Extrait, depuis un asm complet, les définitions des labels `.L…` référencés
+/// par `body` mais définis ailleurs (pool de constantes), de façon transitive.
+fn extract_referenced_data(asm: &str, body: &str) -> String {
+    use std::collections::HashSet;
+    let defined: HashSet<String> = defined_labels(body).into_iter().collect();
+    let mut wanted: Vec<String> = referenced_labels(body)
+        .into_iter()
+        .filter(|l| !defined.contains(l))
+        .collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = String::new();
+    let mut idx = 0usize;
+    while idx < wanted.len() {
+        let label = wanted[idx].clone();
+        idx += 1;
+        if !seen.insert(label.clone()) {
+            continue;
+        }
+        if let Some(block) = extract_label_block(asm, &label) {
+            for r in referenced_labels(&block) {
+                if !defined.contains(&r) && !wanted.contains(&r) {
+                    wanted.push(r);
+                }
+            }
+            out.push_str(&block);
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+    }
+    if !out.is_empty() {
+        // Revenir dans `.text` après les données.
+        out.push_str(".text\n");
+    }
+    out
+}
+
+/// Préfixe tous les labels locaux `.L…` par `0ass_<symbol>_`. Le préfixe ne
+/// commence pas par `.L` : les labels deviennent des symboles locaux, résolus
+/// entre le bloc `naked_asm!` (code) et le bloc `global_asm!` (données).
+fn prefix_labels(text: &str, symbol: &str) -> String {
+    // Le préfixe commence par `_` : un symbole assembleur ne peut pas commencer
+    // par un chiffre (d'où l'échec avec `0ass_…`).
+    text.replace(".L", &format!("_0ass_{symbol}_"))
+}
+
+/// Encode un bloc asm en littéral de chaîne Rust (pour `global_asm!`).
+fn asm_string_block(text: &str) -> String {
+    let escaped = text
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    format!("\"{escaped}\"")
 }
 
 /// Collecte les symboles de fonctions appelées dans le corps assembleur.
@@ -791,14 +1030,9 @@ fn asm_string_literal(line: &str) -> String {
 /// corps utilise les registres préfixés par `%`.
 fn naked_asm_block(body: &str, symbol: &str) -> String {
     let att = body.contains('%');
-    let tag = format!(".L{symbol}_");
     let mut out = String::new();
     for line in body.lines() {
-        let renamed = if line.contains(".L") {
-            line.replace(".L", &tag)
-        } else {
-            line.to_string()
-        };
+        let renamed = prefix_labels(line, symbol);
         out.push_str("        ");
         out.push_str(&asm_string_literal(&renamed));
         out.push_str(",\n");
@@ -836,6 +1070,18 @@ fn build_replacement(entry: &GenFn, arch: &str) -> String {
     let body = &sig.body;
     let asm = naked_asm_block(&entry.body, symbol);
 
+    // Données référencées (chaînes, tables de saut…) : émises dans un bloc
+    // `global_asm!` séparé, référencées par le code via le même préfixe.
+    let data_block = if entry.data.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n// 0ass : données référencées (pool de constantes).\n#[cfg(target_arch = \"{arch}\")]\ncore::arch::global_asm!(\n    {data}\n);\n",
+            arch = arch,
+            data = asm_string_block(&prefix_labels(&entry.data, symbol)),
+        )
+    };
+
     format!(
         r#"// 0ass : repli portable (corps d'origine, inchangé) — utilisé si le chemin
 // assembleur n'est pas pris (autre architecture, build portable).
@@ -850,7 +1096,7 @@ fn build_replacement(entry: &GenFn, arch: &str) -> String {
     core::arch::naked_asm!(
 {asm}    );
 }}
-
+{data_block}
 // 0ass : wrapper — signature publique inchangée, le reste du programme compile.
 #[cfg(target_arch = "{arch}")]
 {vis_kw}{unsafe_kw}fn {name}({params}){ret} {{
@@ -866,6 +1112,7 @@ fn build_replacement(entry: &GenFn, arch: &str) -> String {
         symbol = symbol,
         naked_params = naked_params,
         asm = asm,
+        data_block = data_block,
         args = args,
         arch = arch,
     )
@@ -1065,7 +1312,7 @@ fn generate_asm_via_whole_crate(
     candidate: &Candidate,
     sig: &FnSig,
     progress: Option<Arc<Mutex<Vec<String>>>>,
-) -> Result<String> {
+) -> Result<(String, String)> {
     let src_path = resolve_source_path(project, &manifest.project.root, &candidate.file)
         .ok_or_else(|| {
             anyhow!(
@@ -1121,7 +1368,7 @@ fn build_crate_and_extract(
     symbol: &str,
     fn_name: &str,
     progress: Option<Arc<Mutex<Vec<String>>>>,
-) -> Result<String> {
+) -> Result<(String, String)> {
     send_progress(
         progress.clone(),
         "Compilation du crate pour extraire l'assembleur (cargo rustc --emit asm)...",
@@ -1129,7 +1376,7 @@ fn build_crate_and_extract(
     let mut last_err: Option<anyhow::Error> = None;
     for target in [&["--lib"][..], &["--bins"][..]] {
         match build_and_extract_once(crate_root, symbol, fn_name, target) {
-            Ok(body) => return Ok(body),
+            Ok(res) => return Ok(res),
             Err(e) => last_err = Some(e),
         }
     }
@@ -1141,7 +1388,7 @@ fn build_and_extract_once(
     symbol: &str,
     fn_name: &str,
     target: &[&str],
-) -> Result<String> {
+) -> Result<(String, String)> {
     let mut args: Vec<&str> = vec!["rustc"];
     args.extend_from_slice(target);
     args.extend_from_slice(&["--release", "--", "--emit", "asm"]);
@@ -1171,8 +1418,53 @@ fn build_and_extract_once(
     })?;
     let asm_text = std::fs::read_to_string(&asm_file)
         .with_context(|| format!("lecture de {}", asm_file.display()))?;
-    extract_symbol_from_asm(&asm_text, symbol)
-        .ok_or_else(|| anyhow!("corps assembleur introuvable pour {symbol}"))
+    let body = extract_symbol_from_asm(&asm_text, symbol)
+        .ok_or_else(|| anyhow!("corps assembleur introuvable pour {symbol}"))?;
+    finalize_asm(&asm_text, &body, fn_name)
+}
+
+/// Tronque un symbole manglé pour un message d'erreur lisible.
+fn short_sym(s: &str) -> String {
+    if s.chars().count() <= 34 {
+        s.to_string()
+    } else {
+        let tail: String = s.chars().skip(s.chars().count() - 34).collect();
+        format!("…{tail}")
+    }
+}
+
+/// Finalise l'extraction : fermeture des appels locaux, vérification
+/// d'autonomie, extraction des données. Renvoie `(code, données)` ou une
+/// erreur claire si la fonction n'est pas convertible de façon autonome.
+fn finalize_asm(asm_text: &str, body0: &str, fn_name: &str) -> Result<(String, String)> {
+    let (code, external) = gather_local_closure(asm_text, body0);
+    let blocking: Vec<String> = external
+        .into_iter()
+        .filter(|s| !is_allowed_external(s))
+        .collect();
+    if !blocking.is_empty() {
+        let sample = blocking
+            .iter()
+            .take(3)
+            .map(|s| short_sym(s))
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!(
+            "{fn_name} non convertible : {} appel(s) externe(s) non résoluble(s) dans l'unité \
+             d'assemblage (ex. {sample}). Cette fonction dépend de code Rust généré à part \
+             (monomorphisations/drop glue) : la réémission d'asm en texte ne peut pas la \
+             reconstituer.",
+            blocking.len()
+        );
+    }
+    if code.contains(".refptr") {
+        bail!(
+            "{fn_name} non convertible : elle utilise des pointeurs d'import `.refptr`, \
+             non supportés par la réémission d'asm en texte."
+        );
+    }
+    let data = extract_referenced_data(asm_text, &code);
+    Ok((code, data))
 }
 
 /// Répertoire `target` du crate (via `cargo metadata`).
@@ -1258,13 +1550,16 @@ fn extract_symbol_from_asm(asm: &str, symbol: &str) -> Option<String> {
         // Fin de fonction uniquement : on garde tous les `ret` (plusieurs blocs).
         if t.starts_with(".size")
             || t.starts_with(".Lfunc_end")
-            || t.starts_with(".cfi_endproc")
             || t.starts_with(".ident")
             || t.starts_with(".section")
             || t.starts_with(".globl")
             || (t.ends_with(':') && !t.starts_with(".L"))
         {
             break;
+        }
+        // Métadonnées de déroulement / debug : exclues (cadre non fermé sinon).
+        if is_meta_directive(t) {
+            continue;
         }
         out.push(line.to_string());
     }
@@ -1448,13 +1743,15 @@ fn gen_entry(
 
     // ── Chemin A : compilation isolée réussie ──
     if let Some(asm_text) = compiled_asm {
-        let body = extract_function_asm(&asm_text, &symbol)
+        let body0 = extract_function_asm(&asm_text, &symbol)
             .ok_or_else(|| anyhow!("corps assembleur introuvable pour {symbol}"))?;
-        let calls = collect_calls(&body);
+        let (body, data) = finalize_asm(&asm_text, &body0, &candidate.fn_name)?;
+        let calls = collect_calls(&body0);
         let entry = GenFn {
             fn_name: base_name.clone(),
             symbol: symbol.clone(),
             body: body.clone(),
+            data,
             start,
             end,
             sig: sig.clone(),
@@ -1477,12 +1774,14 @@ fn gen_entry(
     }
 
     // ── Chemin B : fallback, compilation du crate entier (items privés inclus) ──
-    let body = generate_asm_via_whole_crate(project, manifest, candidate, &sig, progress.clone())?;
+    let (body, data) =
+        generate_asm_via_whole_crate(project, manifest, candidate, &sig, progress.clone())?;
     let calls = collect_calls(&body);
     let entry = GenFn {
         fn_name: base_name.clone(),
         symbol: format!("{}_0ass_asm", base_name),
         body: body.clone(),
+        data,
         start,
         end,
         sig: sig.clone(),
@@ -1688,7 +1987,7 @@ mod tests {
     fn naked_block_uniquifies_labels_and_flags_att() {
         let block =
             naked_asm_block("\tje .LBB0_1\n\txorl %eax, %eax\n.LBB0_1:\n\tretq", "foo_0ass_asm");
-        assert!(block.contains(".Lfoo_0ass_asm_BB0_1"), "{block}");
+        assert!(block.contains("_0ass_foo_0ass_asm_BB0_1"), "{block}");
         assert!(block.contains("options(att_syntax)"), "{block}");
     }
 
@@ -1708,6 +2007,7 @@ mod tests {
             fn_name: "f".into(),
             symbol: "f_0ass_asm".into(),
             body: "\tmovl %edi, %eax\n\tretq".into(),
+            data: String::new(),
             start: 0,
             end: 1,
             sig,
@@ -1740,5 +2040,17 @@ mod tests {
         let with_shim = format!("{original}\n\n{SHIM_MARKER} x\n#[no_mangle]\npub extern \"C\" fn f() {{}}\n");
         assert_eq!(strip_shim(&with_shim), original, "CRLF doit être préservé");
         assert_eq!(strip_shim(original), original, "sans shim, inchangé");
+    }
+
+    #[test]
+    fn extraction_strips_unwind_directives() {
+        let asm = "sym:\n\t.seh_proc sym\n\t.seh_pushreg %rbx\n\tpushq %rbx\n\t.seh_endprologue\n\tretq\n\t.cfi_endproc\n\t.loc 1 2 0\n.Lfunc_end0:\n\t.size sym, .-sym\n";
+        let body = extract_function_asm(asm, "sym").unwrap();
+        assert!(!body.contains(".seh_"), "{body}");
+        assert!(!body.contains(".cfi_"), "{body}");
+        assert!(!body.contains(".loc"), "{body}");
+        assert!(body.contains("pushq %rbx"), "{body}");
+        assert!(body.contains("retq"), "{body}");
+        assert!(!body.contains(".size"), "{body}");
     }
 }
