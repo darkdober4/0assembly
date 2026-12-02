@@ -6,6 +6,7 @@
 pub mod ai;
 pub mod asmgen;
 pub mod campaign;
+pub mod measure;
 pub mod runner;
 pub mod stats;
 

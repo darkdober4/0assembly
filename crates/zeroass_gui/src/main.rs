@@ -22,6 +22,8 @@ struct TaskResult {
 enum Task {
     Scan,
     Asm { id: String },
+    Export { id: String },
+    Measure { id: String },
 }
 
 struct App {
@@ -161,17 +163,24 @@ impl App {
                         },
                     }
                 }
-                Task::Asm { id } => match report_dir {
+                Task::Asm { id } => {
+                    run_asm_task(&project, report_dir.as_ref(), &id, false, &label)
+                }
+                Task::Export { id } => {
+                    run_asm_task(&project, report_dir.as_ref(), &id, true, &label)
+                }
+                Task::Measure { id } => match report_dir {
                     None => TaskResult {
                         label: label.to_string(),
                         message: "aucun rapport".into(),
                         manifest: None,
                     },
-                    Some(dir) => match zeroass_engine::asmgen::apply_to_source(&project, &dir, &id)
-                    {
-                        Ok(outcome) => TaskResult {
+                    Some(dir) => match zeroass_engine::measure::measure_candidate(
+                        &project, &dir, &id,
+                    ) {
+                        Ok(o) => TaskResult {
                             label: label.to_string(),
-                            message: outcome.message.clone(),
+                            message: o.message,
                             manifest: None,
                         },
                         Err(e) => TaskResult {
@@ -184,6 +193,36 @@ impl App {
             };
             let _ = tx.send(result);
         });
+    }
+}
+
+/// Génère l'assembleur (mode destructif ou export non destructif).
+fn run_asm_task(
+    project: &Path,
+    report_dir: Option<&PathBuf>,
+    id: &str,
+    export: bool,
+    label: &str,
+) -> TaskResult {
+    let Some(dir) = report_dir else {
+        return TaskResult {
+            label: label.to_string(),
+            message: "aucun rapport".into(),
+            manifest: None,
+        };
+    };
+    let result = if export {
+        asmgen::export_artifacts(project, dir, id)
+    } else {
+        asmgen::apply_to_source(project, dir, id)
+    };
+    TaskResult {
+        label: label.to_string(),
+        message: match result {
+            Ok(outcome) => outcome.message,
+            Err(e) => format!("échec : {e}"),
+        },
+        manifest: None,
     }
 }
 
@@ -259,6 +298,30 @@ impl eframe::App for App {
                     if let Some(idx) = self.selected {
                         let id = self.manifest.candidates[idx].id.clone();
                         self.spawn(Task::Asm { id }, "asm");
+                    }
+                }
+                if ui
+                    .add_enabled(!busy && self.selected.is_some(), egui::Button::new("Exporter"))
+                    .on_hover_text(
+                        "Export non destructif : assembleur + remplacement, sans toucher à la source",
+                    )
+                    .clicked()
+                {
+                    if let Some(idx) = self.selected {
+                        let id = self.manifest.candidates[idx].id.clone();
+                        self.spawn(Task::Export { id }, "export");
+                    }
+                }
+                if ui
+                    .add_enabled(!busy && self.selected.is_some(), egui::Button::new("Mesurer"))
+                    .on_hover_text(
+                        "Build → mesure → conversion → build/tests → mesure ; restaure si le gain n'est pas significatif",
+                    )
+                    .clicked()
+                {
+                    if let Some(idx) = self.selected {
+                        let id = self.manifest.candidates[idx].id.clone();
+                        self.spawn(Task::Measure { id }, "mesure");
                     }
                 }
                 ui.separator();

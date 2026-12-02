@@ -79,6 +79,8 @@ pub struct GenFn {
     /// Données référencées (pool de constantes : chaînes, tables de saut…),
     /// extraites séparément pour être émises via `global_asm!`.
     pub data: String,
+    /// Appels externes restés non résolus (vide = fonction autonome).
+    pub external: Vec<String>,
     /// Bornes de la fonction dans la source (0-based, end exclusive).
     pub start: usize,
     pub end: usize,
@@ -1312,7 +1314,8 @@ fn generate_asm_via_whole_crate(
     candidate: &Candidate,
     sig: &FnSig,
     progress: Option<Arc<Mutex<Vec<String>>>>,
-) -> Result<(String, String)> {
+    strict: bool,
+) -> Result<(String, String, Vec<String>)> {
     let src_path = resolve_source_path(project, &manifest.project.root, &candidate.file)
         .ok_or_else(|| {
             anyhow!(
@@ -1356,7 +1359,8 @@ fn generate_asm_via_whole_crate(
         .with_context(|| format!("écriture du shim dans {}", src_path.display()))?;
 
     // Quoi qu'il arrive, on restaure le fichier d'origine.
-    let outcome = build_crate_and_extract(&crate_root, &symbol, &candidate.fn_name, progress);
+    let outcome =
+        build_crate_and_extract(&crate_root, &symbol, &candidate.fn_name, progress, strict);
     let _ = std::fs::write(&src_path, &original);
     outcome
 }
@@ -1368,14 +1372,15 @@ fn build_crate_and_extract(
     symbol: &str,
     fn_name: &str,
     progress: Option<Arc<Mutex<Vec<String>>>>,
-) -> Result<(String, String)> {
+    strict: bool,
+) -> Result<(String, String, Vec<String>)> {
     send_progress(
         progress.clone(),
         "Compilation du crate pour extraire l'assembleur (cargo rustc --emit asm)...",
     );
     let mut last_err: Option<anyhow::Error> = None;
     for target in [&["--lib"][..], &["--bins"][..]] {
-        match build_and_extract_once(crate_root, symbol, fn_name, target) {
+        match build_and_extract_once(crate_root, symbol, fn_name, target, strict) {
             Ok(res) => return Ok(res),
             Err(e) => last_err = Some(e),
         }
@@ -1388,7 +1393,8 @@ fn build_and_extract_once(
     symbol: &str,
     fn_name: &str,
     target: &[&str],
-) -> Result<(String, String)> {
+    strict: bool,
+) -> Result<(String, String, Vec<String>)> {
     let mut args: Vec<&str> = vec!["rustc"];
     args.extend_from_slice(target);
     args.extend_from_slice(&["--release", "--", "--emit", "asm"]);
@@ -1420,7 +1426,7 @@ fn build_and_extract_once(
         .with_context(|| format!("lecture de {}", asm_file.display()))?;
     let body = extract_symbol_from_asm(&asm_text, symbol)
         .ok_or_else(|| anyhow!("corps assembleur introuvable pour {symbol}"))?;
-    finalize_asm(&asm_text, &body, fn_name)
+    finalize_asm(&asm_text, &body, fn_name, strict)
 }
 
 /// Tronque un symbole manglé pour un message d'erreur lisible.
@@ -1436,35 +1442,41 @@ fn short_sym(s: &str) -> String {
 /// Finalise l'extraction : fermeture des appels locaux, vérification
 /// d'autonomie, extraction des données. Renvoie `(code, données)` ou une
 /// erreur claire si la fonction n'est pas convertible de façon autonome.
-fn finalize_asm(asm_text: &str, body0: &str, fn_name: &str) -> Result<(String, String)> {
+fn finalize_asm(
+    asm_text: &str,
+    body0: &str,
+    fn_name: &str,
+    strict: bool,
+) -> Result<(String, String, Vec<String>)> {
     let (code, external) = gather_local_closure(asm_text, body0);
     let blocking: Vec<String> = external
         .into_iter()
         .filter(|s| !is_allowed_external(s))
         .collect();
-    if !blocking.is_empty() {
-        let sample = blocking
-            .iter()
-            .take(3)
-            .map(|s| short_sym(s))
-            .collect::<Vec<_>>()
-            .join(", ");
-        bail!(
-            "{fn_name} non convertible : {} appel(s) externe(s) non résoluble(s) dans l'unité \
-             d'assemblage (ex. {sample}). Cette fonction dépend de code Rust généré à part \
-             (monomorphisations/drop glue) : la réémission d'asm en texte ne peut pas la \
-             reconstituer.",
-            blocking.len()
-        );
-    }
-    if code.contains(".refptr") {
-        bail!(
-            "{fn_name} non convertible : elle utilise des pointeurs d'import `.refptr`, \
-             non supportés par la réémission d'asm en texte."
-        );
+    if strict {
+        if !blocking.is_empty() {
+            let sample = blocking
+                .iter()
+                .take(3)
+                .map(|s| short_sym(s))
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "{fn_name} non convertible en source : {} appel(s) externe(s) non résoluble(s) \
+                 (ex. {sample}). Utilise l'export non destructif pour obtenir l'assembleur de \
+                 référence sans modifier la source.",
+                blocking.len()
+            );
+        }
+        if code.contains(".refptr") {
+            bail!(
+                "{fn_name} non convertible en source : pointeurs d'import `.refptr` non \
+                 supportés. Utilise l'export non destructif."
+            );
+        }
     }
     let data = extract_referenced_data(asm_text, &code);
-    Ok((code, data))
+    Ok((code, data, blocking))
 }
 
 /// Répertoire `target` du crate (via `cargo metadata`).
@@ -1600,6 +1612,7 @@ fn gen_entry(
     visited: &mut Vec<String>,
     out: &mut Vec<GenFn>,
     progress: Option<Arc<Mutex<Vec<String>>>>,
+    strict: bool,
 ) -> Result<GenFn> {
     if visited.contains(&candidate.fn_name) {
         bail!(
@@ -1745,13 +1758,14 @@ fn gen_entry(
     if let Some(asm_text) = compiled_asm {
         let body0 = extract_function_asm(&asm_text, &symbol)
             .ok_or_else(|| anyhow!("corps assembleur introuvable pour {symbol}"))?;
-        let (body, data) = finalize_asm(&asm_text, &body0, &candidate.fn_name)?;
+        let (body, data, external) = finalize_asm(&asm_text, &body0, &candidate.fn_name, strict)?;
         let calls = collect_calls(&body0);
         let entry = GenFn {
             fn_name: base_name.clone(),
             symbol: symbol.clone(),
             body: body.clone(),
             data,
+            external,
             start,
             end,
             sig: sig.clone(),
@@ -1765,7 +1779,7 @@ fn gen_entry(
                     .find(|cand| cand.fn_name == c && cand.lang == "rust")
                     .cloned();
                 if let Some(sub) = sub {
-                    gen_entry(project, manifest, &sub, visited, out, progress.clone())?;
+                    gen_entry(project, manifest, &sub, visited, out, progress.clone(), strict)?;
                 }
             }
         }
@@ -1774,14 +1788,21 @@ fn gen_entry(
     }
 
     // ── Chemin B : fallback, compilation du crate entier (items privés inclus) ──
-    let (body, data) =
-        generate_asm_via_whole_crate(project, manifest, candidate, &sig, progress.clone())?;
+    let (body, data, external) = generate_asm_via_whole_crate(
+        project,
+        manifest,
+        candidate,
+        &sig,
+        progress.clone(),
+        strict,
+    )?;
     let calls = collect_calls(&body);
     let entry = GenFn {
         fn_name: base_name.clone(),
         symbol: format!("{}_0ass_asm", base_name),
         body: body.clone(),
         data,
+        external,
         start,
         end,
         sig: sig.clone(),
@@ -1795,7 +1816,7 @@ fn gen_entry(
                 .find(|cand| cand.fn_name == c && cand.lang == "rust")
                 .cloned();
             if let Some(sub) = sub {
-                gen_entry(project, manifest, &sub, visited, out, progress.clone())?;
+                gen_entry(project, manifest, &sub, visited, out, progress.clone(), strict)?;
             }
         }
     }
@@ -1845,15 +1866,41 @@ fn is_test_fn(lines: &[&str], start: usize) -> bool {
     false
 }
 
+/// Chemin du fichier source d'un candidat (résolu projet → racine du manifeste).
+pub fn resolve_source_for(project: &Path, report_dir: &Path, id: &str) -> Result<PathBuf> {
+    let manifest = crate::campaign::load_manifest(report_dir)?;
+    let candidate = manifest
+        .candidates
+        .iter()
+        .find(|c| c.id == id)
+        .ok_or_else(|| anyhow!("candidat {} introuvable dans le manifeste", id))?;
+    resolve_source_path(project, &manifest.project.root, &candidate.file)
+        .ok_or_else(|| anyhow!("fichier source introuvable : {}", candidate.file))
+}
+
 pub fn generate(project: &Path, report_dir: &Path, id: &str) -> Result<AsmOutcome> {
-    generate_inner(project, report_dir, id, false)
+    generate_inner(project, report_dir, id, false, true)
 }
 
 pub fn apply_to_source(project: &Path, report_dir: &Path, id: &str) -> Result<AsmOutcome> {
-    generate_inner(project, report_dir, id, true)
+    generate_inner(project, report_dir, id, true, true)
 }
 
-fn generate_inner(project: &Path, report_dir: &Path, id: &str, write_source: bool) -> Result<AsmOutcome> {
+/// Export **non destructif** : écrit l'assembleur de référence, le remplacement
+/// Rust prêt à coller et une note, sans jamais modifier la source du projet.
+/// Fonctionne même pour les fonctions non autonomes (exportées alors comme
+/// référence, avec la liste des symboles externes manquants).
+pub fn export_artifacts(project: &Path, report_dir: &Path, id: &str) -> Result<AsmOutcome> {
+    generate_inner(project, report_dir, id, false, false)
+}
+
+fn generate_inner(
+    project: &Path,
+    report_dir: &Path,
+    id: &str,
+    write_source: bool,
+    strict: bool,
+) -> Result<AsmOutcome> {
     let manifest_path = report_dir.join("manifest.json");
     let manifest: Manifest = serde_json::from_str(&std::fs::read_to_string(&manifest_path)?)
         .with_context(|| format!("lecture de {}", manifest_path.display()))?;
@@ -1886,25 +1933,84 @@ fn generate_inner(project: &Path, report_dir: &Path, id: &str, write_source: boo
         &mut Vec::new(),
         &mut entries,
         Some(progress),
+        strict,
     )?;
 
     let modified = rewrite_all(&src_norm, &entries, &arch);
 
     if write_source {
+        // Garde-fou : on n'écrit jamais une source qui ne se lierait pas.
+        if !top.external.is_empty() {
+            bail!(
+                "{} non convertible en source : {} appel(s) externe(s) non résoluble(s).",
+                candidate.fn_name,
+                top.external.len()
+            );
+        }
         if let Some(parent) = src_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(&src_path, &modified)?;
     }
 
-    let asm_out = report_dir.join("asm").join(&asm_name);
-    if let Some(parent) = asm_out.parent() {
+    let asm_dir = report_dir.join("asm");
+    if let Some(parent) = (asm_dir.join(&asm_name)).parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&asm_out, &top.body)?;
+    // Fichier assembleur complet : code puis données référencées.
+    let asm_out = asm_dir.join(&asm_name);
+    let asm_text = if top.data.is_empty() {
+        top.body.clone()
+    } else {
+        format!("{}\n{}", top.body, top.data)
+    };
+    std::fs::write(&asm_out, &asm_text)?;
+
+    // Export non destructif : snippet prêt à coller + note d'autonomie.
+    if !write_source {
+        let stem = format!("{}_{}", base_name, arch);
+        let snippet = build_replacement(&top, &arch);
+        std::fs::write(asm_dir.join(format!("{stem}_replacement.rs")), &snippet)?;
+
+        let mut notes = format!(
+            "Fonction          : {}\nFichier           : {} (lignes {}-{})\nArchitecture      : {}\n",
+            candidate.fn_name, candidate.file, candidate.start_line, candidate.end_line, arch
+        );
+        if top.external.is_empty() {
+            notes.push_str("Autonomie         : OK (aucun appel externe non résolu)\n");
+            notes.push_str("\nCe bloc peut être collé tel quel (voir *_replacement.rs).\n");
+        } else {
+            notes.push_str(&format!(
+                "Autonomie         : NON AUTONOME — {} appel(s) externe(s) non résoluble(s)\n",
+                top.external.len()
+            ));
+            notes.push_str("\nRéférence uniquement : le bloc ne se liera pas tel quel.\n");
+            notes.push_str("Symboles externes (extrait) :\n");
+            for s in top.external.iter().take(25) {
+                notes.push_str(&format!("  - {s}\n"));
+            }
+            if top.external.len() > 25 {
+                notes.push_str(&format!("  … et {} autre(s)\n", top.external.len() - 25));
+            }
+        }
+        std::fs::write(asm_dir.join(format!("{stem}_notes.txt")), notes)?;
+    }
+
+    let message = if write_source {
+        format!("assembleur appliqué à {} ({})", candidate.fn_name, arch)
+    } else if top.external.is_empty() {
+        format!("export non destructif de {} ({}) : autonome", candidate.fn_name, arch)
+    } else {
+        format!(
+            "export non destructif de {} ({}) : référence ({} appel(s) externe(s))",
+            candidate.fn_name,
+            arch,
+            top.external.len()
+        )
+    };
 
     Ok(AsmOutcome {
-        message: format!("assembleur généré pour {} ({})", candidate.fn_name, arch),
+        message,
         asm_file: asm_out,
         arch,
     })
@@ -2008,6 +2114,7 @@ mod tests {
             symbol: "f_0ass_asm".into(),
             body: "\tmovl %edi, %eax\n\tretq".into(),
             data: String::new(),
+            external: Vec::new(),
             start: 0,
             end: 1,
             sig,
