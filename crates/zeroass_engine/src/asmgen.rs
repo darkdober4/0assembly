@@ -1929,6 +1929,444 @@ pub fn apply_to_source(project: &Path, report_dir: &Path, id: &str) -> Result<As
     generate_inner(project, report_dir, id, true, true)
 }
 
+// ---------------------------------------------------------------------------
+// Export en lot : une seule compilation pour tous les candidats
+// ---------------------------------------------------------------------------
+
+/// Autonomie d'un candidat, produite par l'export en lot.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AutonomyInfo {
+    /// La fonction est-elle convertible en source (aucun appel externe) ?
+    pub autonomous: bool,
+    /// Nombre d'appels externes non résolus.
+    pub external: usize,
+    /// Explication lisible.
+    pub note: String,
+}
+
+impl AutonomyInfo {
+    fn no(note: impl Into<String>) -> Self {
+        AutonomyInfo {
+            autonomous: false,
+            external: 0,
+            note: note.into(),
+        }
+    }
+}
+
+/// Résultat d'un export en lot.
+#[derive(Debug, Clone, Default)]
+pub struct BatchOutcome {
+    pub total: usize,
+    pub autonomous: usize,
+    pub message: String,
+}
+
+fn batch_symbol(id: &str) -> String {
+    format!("_0assx_{id}")
+}
+
+/// Blocs `impl` / `trait` d'une source (bornes de lignes 1-based, incluses).
+fn impl_or_trait_spans(src: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut line_starts = vec![0usize];
+    for (i, b) in src.as_bytes().iter().enumerate() {
+        if *b == b'\n' {
+            line_starts.push(i + 1);
+        }
+    }
+    for (ln, &start) in line_starts.iter().enumerate() {
+        let end = src[start..].find('\n').map(|p| start + p).unwrap_or(src.len());
+        let t = src[start..end].trim_start();
+        let is_block = t.starts_with("impl ")
+            || t.starts_with("impl<")
+            || t.starts_with("unsafe impl ")
+            || t.starts_with("trait ");
+        if !is_block {
+            continue;
+        }
+        let Some(open_rel) = src[start..].find('{') else {
+            continue;
+        };
+        let open = start + open_rel;
+        let mut depth = 0i32;
+        let mut close = None;
+        for (i, c) in src[open..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(open + i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(c) = close {
+            let a = ln + 1;
+            let b = src[..=c].matches('\n').count() + 1;
+            spans.push((a, b));
+        }
+    }
+    spans
+}
+
+/// Compile le crate en `--emit asm` (`--lib`, puis `--bins`).
+fn build_crate_asm(crate_root: &Path) -> Result<()> {
+    let mut last: Option<anyhow::Error> = None;
+    for target in [&["--lib"][..], &["--bins"][..]] {
+        let mut args: Vec<&str> = vec!["rustc"];
+        args.extend_from_slice(target);
+        // Mode « triage » : sans LTO (nettement plus rapide pour balayer tout un
+        // projet). Le code extrait reste fidèle au source, mais peut différer du
+        // binaire final produit avec LTO.
+        args.extend_from_slice(&[
+            "--release",
+            "--config",
+            "profile.release.lto=false",
+            "--",
+            "--emit",
+            "asm",
+            "-C",
+            "debuginfo=0",
+        ]);
+        let out = std::process::Command::new("cargo")
+            .args(&args)
+            .current_dir(crate_root)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output();
+        match out {
+            Ok(o) if o.status.success() => return Ok(()),
+            Ok(o) => {
+                let e = String::from_utf8_lossy(&o.stderr);
+                let tail: Vec<&str> = e.lines().rev().take(8).collect();
+                let tail = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+                last = Some(anyhow!("cargo {} :\n{}", target.join(" "), tail));
+            }
+            Err(e) => last = Some(anyhow::Error::from(e)),
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow!("compilation impossible")))
+}
+
+/// Écrit les artefacts d'un candidat (asm, remplacement, note) et renvoie son
+/// autonomie.
+#[allow(clippy::too_many_arguments)]
+fn write_one(
+    asm_dir: &Path,
+    base: &str,
+    arch: &str,
+    sig: &FnSig,
+    body: String,
+    data: String,
+    external: Vec<String>,
+) -> Result<AutonomyInfo> {
+    let symbol = format!("{base}_0ass_asm");
+    let entry = GenFn {
+        fn_name: base.to_string(),
+        symbol,
+        body: body.clone(),
+        data: data.clone(),
+        external: external.clone(),
+        start: 0,
+        end: 0,
+        sig: sig.clone(),
+    };
+    let stem = format!("{base}_{arch}");
+    let asm_text = if data.is_empty() {
+        body
+    } else {
+        format!("{}\n{}", body, data)
+    };
+    std::fs::write(asm_dir.join(format!("{stem}.s")), asm_text)?;
+    std::fs::write(
+        asm_dir.join(format!("{stem}_replacement.rs")),
+        build_replacement(&entry, arch),
+    )?;
+    let mut notes = format!(
+        "Fonction          : {}\nArchitecture      : {}\n",
+        base, arch
+    );
+    if external.is_empty() {
+        notes.push_str("Autonomie         : OK (aucun appel externe non résolu)\n");
+    } else {
+        notes.push_str(&format!(
+            "Autonomie         : NON AUTONOME — {} appel(s) externe(s)\n",
+            external.len()
+        ));
+        for s in external.iter().take(25) {
+            notes.push_str(&format!("  - {s}\n"));
+        }
+    }
+    std::fs::write(asm_dir.join(format!("{stem}_notes.txt")), notes)?;
+    Ok(AutonomyInfo {
+        autonomous: external.is_empty(),
+        external: external.len(),
+        note: if external.is_empty() {
+            "autonome".into()
+        } else {
+            format!("{} appel(s) externe(s)", external.len())
+        },
+    })
+}
+
+/// Candidat préparé pour l'export en lot.
+struct BatchItem {
+    id: String,
+    name: String,
+    file: PathBuf,
+    sig: FnSig,
+    shim: String,
+}
+
+/// Injecte les shims, compile, puis restaure **toujours** les fichiers.
+fn try_batch_build(
+    root: &Path,
+    items: &[&BatchItem],
+    originals: &std::collections::BTreeMap<PathBuf, String>,
+) -> Result<()> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for it in items {
+        if !files.contains(&it.file) {
+            files.push(it.file.clone());
+        }
+    }
+    for file in &files {
+        let mut text = originals.get(file).cloned().unwrap_or_default();
+        for it in items.iter().filter(|i| &i.file == file) {
+            text.push_str(&it.shim);
+        }
+        std::fs::write(file, text)?;
+    }
+    let result = build_crate_asm(root);
+    for file in &files {
+        if let Some(orig) = originals.get(file) {
+            let _ = std::fs::write(file, orig);
+        }
+    }
+    result
+}
+
+/// Extrait et écrit les artefacts des candidats **du build qui vient d'avoir
+/// lieu** (les fichiers `.s` sont écrasés à chaque compilation).
+fn batch_extract(
+    root: &Path,
+    items: &[&BatchItem],
+    asm_dir: &Path,
+    arch: &str,
+    info: &mut std::collections::BTreeMap<String, AutonomyInfo>,
+    processed: &mut usize,
+    total: usize,
+) {
+    let target_dir = cargo_target_dir(root).unwrap_or_else(|| root.join("target"));
+    let mut asm_texts: Vec<String> = Vec::new();
+    {
+        let mut files = Vec::new();
+        collect_asm_files(&target_dir, &mut files, 0);
+        for f in files {
+            if let Ok(t) = std::fs::read_to_string(&f) {
+                asm_texts.push(t);
+            }
+        }
+    }
+    for it in items {
+        *processed += 1;
+        send_progress(
+            Some(progress_messages()),
+            &format!("[{processed}/{total}] {}", it.name),
+        );
+        let symbol = batch_symbol(&it.id);
+        let needle = format!("\n{symbol}:");
+        let Some(asm_text) = asm_texts
+            .iter()
+            .find(|t| t.contains(&needle) || t.starts_with(&format!("{symbol}:")))
+        else {
+            info.insert(it.id.clone(), AutonomyInfo::no("symbole absent de l'asm"));
+            continue;
+        };
+        let Some(body0) = extract_symbol_from_asm(asm_text, &symbol) else {
+            info.insert(it.id.clone(), AutonomyInfo::no("corps asm introuvable"));
+            continue;
+        };
+        let (code, external) = gather_local_closure(asm_text, &body0);
+        let external: Vec<String> = external
+            .into_iter()
+            .filter(|s| !is_allowed_external(s))
+            .collect();
+        let data = extract_referenced_data(asm_text, &code);
+        match write_one(asm_dir, &it.name, arch, &it.sig, code, data, external) {
+            Ok(i) => {
+                info.insert(it.id.clone(), i);
+            }
+            Err(e) => {
+                info.insert(it.id.clone(), AutonomyInfo::no(format!("écriture : {e}")));
+            }
+        }
+    }
+}
+
+/// Exporte **tous** les candidats du manifeste en une seule compilation.
+///
+/// Non destructif (shims temporaires retirés) ; écrit `autonomy.json` dans le
+/// rapport et les artefacts par fonction. En cas d'échec de la compilation
+/// groupée, on retombe fichier par fichier, puis candidat par candidat.
+pub fn export_all(project: &Path, report_dir: &Path) -> Result<BatchOutcome> {
+    use std::collections::BTreeMap;
+
+    let manifest = crate::campaign::load_manifest(report_dir)?;
+    let arch = std::env::consts::ARCH.to_string();
+    let asm_dir = report_dir.join("asm");
+    std::fs::create_dir_all(&asm_dir)?;
+    let total = manifest.candidates.len();
+
+    // Regroupement par crate.
+    let mut groups: BTreeMap<PathBuf, Vec<BatchItem>> = BTreeMap::new();
+    let mut info: BTreeMap<String, AutonomyInfo> = BTreeMap::new();
+
+    for cand in &manifest.candidates {
+        let base = strip_all_portable(&cand.fn_name);
+        let Some(src_path) = resolve_source_path(project, &manifest.project.root, &cand.file)
+        else {
+            info.insert(cand.id.clone(), AutonomyInfo::no("fichier source introuvable"));
+            continue;
+        };
+        let Some(root) = find_cargo_root_from(&src_path) else {
+            info.insert(cand.id.clone(), AutonomyInfo::no("aucun Cargo.toml"));
+            continue;
+        };
+        let Ok(src) = std::fs::read_to_string(&src_path) else {
+            info.insert(cand.id.clone(), AutonomyInfo::no("fichier illisible"));
+            continue;
+        };
+        if src.contains(&format!("fn {base}_0ass_asm")) {
+            info.insert(
+                cand.id.clone(),
+                AutonomyInfo::no("déjà convertie"),
+            );
+            continue;
+        }
+        let Some((start, end)) = locate_function(&src, &base) else {
+            info.insert(cand.id.clone(), AutonomyInfo::no("fonction introuvable"));
+            continue;
+        };
+        if impl_or_trait_spans(&src)
+            .into_iter()
+            .any(|(a, b)| start >= a && start <= b)
+        {
+            info.insert(
+                cand.id.clone(),
+                AutonomyInfo::no("méthode de type/trait (contexte de classe)"),
+            );
+            continue;
+        }
+        let lines: Vec<&str> = src.lines().collect();
+        let fn_text = lines[(start - 1)..end.min(lines.len())].join("\n");
+        let Some(sig) = parse_fn(&fn_text) else {
+            info.insert(cand.id.clone(), AutonomyInfo::no("signature illisible"));
+            continue;
+        };
+        if sig.is_async || sig.is_const || sig.is_generic {
+            info.insert(
+                cand.id.clone(),
+                AutonomyInfo::no("async/const/générique"),
+            );
+            continue;
+        }
+        let symbol = batch_symbol(&cand.id);
+        let shim = format!(
+            "\n\n// 0ass (lot) : shim temporaire d'extraction.\n\
+             #[allow(dead_code, unused_imports, unused_variables, improper_ctypes_definitions)]\n\
+             #[no_mangle]\n\
+             #[inline(never)]\n\
+             pub {}extern \"C\" fn {symbol}({params}){ret} {body}\n",
+            if sig.is_unsafe { "unsafe " } else { "" },
+            symbol = symbol,
+            params = sig.params.join(", "),
+            ret = sig.ret,
+            body = sig.body,
+        );
+        groups.entry(root).or_default().push(BatchItem {
+            id: cand.id.clone(),
+            name: base,
+            file: src_path,
+            sig,
+            shim,
+        });
+    }
+
+    // Origine de chaque fichier (pour restauration exacte).
+    let mut originals: BTreeMap<PathBuf, String> = BTreeMap::new();
+    for items in groups.values() {
+        for it in items {
+            if !originals.contains_key(&it.file) {
+                if let Ok(text) = std::fs::read_to_string(&it.file) {
+                    originals.insert(it.file.clone(), strip_shim(&text));
+                }
+            }
+        }
+    }
+
+    let mut processed = 0usize;
+    for (root, items) in groups {
+        let mut files: Vec<PathBuf> = Vec::new();
+        for it in &items {
+            if !files.contains(&it.file) {
+                files.push(it.file.clone());
+            }
+        }
+
+        // 1) Compilation groupée : tous les shims du crate, puis extraction
+        //    immédiate (les .s ne survivent pas aux builds suivants).
+        let all: Vec<&BatchItem> = items.iter().collect();
+        if try_batch_build(&root, &all, &originals).is_ok() {
+            batch_extract(
+                &root, &all, &asm_dir, &arch, &mut info, &mut processed, total,
+            );
+            continue;
+        }
+
+        // 2) Repli fichier par fichier, extraction après chaque build réussi.
+        for file in &files {
+            let sub: Vec<&BatchItem> = items.iter().filter(|i| &i.file == file).collect();
+            if try_batch_build(&root, &sub, &originals).is_ok() {
+                batch_extract(
+                    &root, &sub, &asm_dir, &arch, &mut info, &mut processed, total,
+                );
+            } else {
+                for it in sub {
+                    processed += 1;
+                    info.insert(
+                        it.id.clone(),
+                        AutonomyInfo::no("compilation en échec (contexte de classe ?)"),
+                    );
+                }
+            }
+        }
+    }
+
+    // 4) Consignation.
+    let autonomous = info.values().filter(|i| i.autonomous).count();
+    std::fs::write(
+        report_dir.join("autonomy.json"),
+        serde_json::to_string_pretty(&info).unwrap_or_else(|_| "{}".into()),
+    )?;
+    let message = format!(
+        "export en lot : {} autonome(s) / {} candidat(s) — artefacts dans {}",
+        autonomous,
+        total,
+        asm_dir.display()
+    );
+    Ok(BatchOutcome {
+        total,
+        autonomous,
+        message,
+    })
+}
+
 /// Export **non destructif** : écrit l'assembleur de référence, le remplacement
 /// Rust prêt à coller et une note, sans jamais modifier la source du projet.
 /// Fonctionne même pour les fonctions non autonomes (exportées alors comme

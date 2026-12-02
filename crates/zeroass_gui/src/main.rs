@@ -24,6 +24,7 @@ enum Task {
     Asm { id: String },
     Export { id: String },
     Measure { id: String },
+    ExportAll,
 }
 
 struct App {
@@ -32,6 +33,8 @@ struct App {
     report_root: PathBuf,
     report_dir: Option<PathBuf>,
     manifest: Manifest,
+    /// Autonomie par candidat (issue de l'export en lot).
+    autonomy: std::collections::BTreeMap<String, zeroass_engine::asmgen::AutonomyInfo>,
     selected: Option<usize>,
     filter: String,
     only_pending: bool,
@@ -70,6 +73,7 @@ impl App {
             report_root,
             report_dir: None,
             manifest,
+            autonomy: std::collections::BTreeMap::new(),
             selected: None,
             filter: String::new(),
             only_pending: true,
@@ -88,14 +92,26 @@ impl App {
             Ok(dir) => match campaign::load_manifest(&dir) {
                 Ok(m) => {
                     self.status = format!("rapport : {}", dir.display());
-                    self.report_dir = Some(dir);
                     self.manifest = m;
+                    self.load_autonomy(&dir);
+                    self.report_dir = Some(dir);
                 }
                 Err(e) => self.status = format!("manifeste illisible : {e}"),
             },
             Err(e) => {
                 self.report_dir = None;
                 self.status = format!("aucun rapport : {e}");
+            }
+        }
+    }
+
+    /// Charge `autonomy.json` du rapport (s'il existe).
+    fn load_autonomy(&mut self, report_dir: &Path) {
+        self.autonomy.clear();
+        let path = report_dir.join("autonomy.json");
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(map) = serde_json::from_str(&text) {
+                self.autonomy = map;
             }
         }
     }
@@ -169,6 +185,25 @@ impl App {
                 Task::Export { id } => {
                     run_asm_task(&project, report_dir.as_ref(), &id, true, &label)
                 }
+                Task::ExportAll => match report_dir {
+                    None => TaskResult {
+                        label: label.to_string(),
+                        message: "aucun rapport".into(),
+                        manifest: None,
+                    },
+                    Some(dir) => match asmgen::export_all(&project, &dir) {
+                        Ok(o) => TaskResult {
+                            label: label.to_string(),
+                            message: o.message,
+                            manifest: None,
+                        },
+                        Err(e) => TaskResult {
+                            label: label.to_string(),
+                            message: format!("échec : {e}"),
+                            manifest: None,
+                        },
+                    },
+                },
                 Task::Measure { id } => match report_dir {
                     None => TaskResult {
                         label: label.to_string(),
@@ -253,6 +288,10 @@ impl eframe::App for App {
                 self.manifest = m;
                 self.reload();
             }
+            // Rafraîchit l'autonomie (écrite par l'export en lot).
+            if let Some(dir) = self.report_dir.clone() {
+                self.load_autonomy(&dir);
+            }
         }
         if self.busy.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
@@ -311,6 +350,15 @@ impl eframe::App for App {
                         let id = self.manifest.candidates[idx].id.clone();
                         self.spawn(Task::Export { id }, "export");
                     }
+                }
+                if ui
+                    .add_enabled(!busy && self.report_dir.is_some(), egui::Button::new("Exporter tout"))
+                    .on_hover_text(
+                        "Exporte tous les candidats en une seule compilation et écrit autonomy.json",
+                    )
+                    .clicked()
+                {
+                    self.spawn(Task::ExportAll, "export lot");
                 }
                 if ui
                     .add_enabled(!busy && self.selected.is_some(), egui::Button::new("Mesurer"))
@@ -407,6 +455,26 @@ impl eframe::App for App {
                             ui.label(&c.id);
                             ui.label(&c.file);
                             ui.colored_label(status_color(c.status), format!("{:?}", c.status));
+                            match self.autonomy.get(&c.id) {
+                                Some(a) if a.autonomous => {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(120, 200, 120),
+                                        "asm ✓",
+                                    )
+                                    .on_hover_text("convertible en source");
+                                }
+                                Some(a) => {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(150, 150, 150),
+                                        "asm ✗",
+                                    )
+                                    .on_hover_text(&a.note);
+                                }
+                                None => {
+                                    ui.label("")
+                                        .on_hover_text("lance « Exporter tout »");
+                                }
+                            }
                         });
                     }
                 });
