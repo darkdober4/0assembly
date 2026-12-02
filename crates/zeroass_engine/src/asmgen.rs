@@ -1866,6 +1866,49 @@ fn is_test_fn(lines: &[&str], start: usize) -> bool {
     false
 }
 
+/// Localise une fonction par son nom dans une source et renvoie ses lignes
+/// (1-based, bornes incluses). Indispensable pour enchaîner les conversions :
+/// les numéros du manifeste deviennent périmés dès qu'un fichier est réécrit.
+fn locate_function(src: &str, name: &str) -> Option<(usize, usize)> {
+    let needle = format!("fn {name}");
+    let bytes = src.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut from = 0usize;
+    while let Some(rel) = src[from..].find(&needle) {
+        let abs = from + rel;
+        let after = abs + needle.len();
+        let before_ok = abs == 0 || !is_ident(bytes[abs - 1]);
+        let after_ok = after >= bytes.len() || !is_ident(bytes[after]);
+        if before_ok && after_ok {
+            let open = src[after..].find('(')? + after;
+            let close = matching_paren(src, open)?;
+            let brace = src[close + 1..].find('{')? + close + 1;
+            let mut depth = 0i32;
+            let mut end = None;
+            for (i, c) in src[brace..].char_indices() {
+                match c {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(brace + i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let end = end?;
+            // Numéro de ligne (1-based) = nombre de sauts de ligne avant l'index.
+            let start_line = src[..abs].matches('\n').count() + 1;
+            let end_line = src[..=end].matches('\n').count() + 1;
+            return Some((start_line, end_line));
+        }
+        from = abs + needle.len();
+    }
+    None
+}
+
 /// Chemin du fichier source d'un candidat (résolu projet → racine du manifeste).
 pub fn resolve_source_for(project: &Path, report_dir: &Path, id: &str) -> Result<PathBuf> {
     let manifest = crate::campaign::load_manifest(report_dir)?;
@@ -1916,9 +1959,27 @@ fn generate_inner(
     let src = std::fs::read_to_string(&src_path)
         .with_context(|| format!("lecture de {}", src_path.display()))?;
 
+    let base_name = strip_all_portable(&candidate.fn_name);
+
+    // Déjà convertie ? La fonction existe alors sous `<nom>_0ass_asm`.
+    if src.contains(&format!("fn {base_name}_0ass_asm")) {
+        bail!(
+            "{} est déjà convertie en assembleur — supprime le bloc 0ass pour recommencer",
+            candidate.fn_name
+        );
+    }
+
+    // Relocalisation : les numéros de ligne du manifeste sont périmés dès qu'une
+    // conversion précédente a réécrit ce fichier.
+    let (start_line, end_line) =
+        locate_function(&src, &base_name).unwrap_or((candidate.start_line, candidate.end_line));
+    let mut eff = candidate.clone();
+    eff.start_line = start_line;
+    eff.end_line = end_line;
+    let candidate = &eff;
+
     check_candidate(&src, candidate)?;
 
-    let base_name = strip_all_portable(&candidate.fn_name);
     let src_norm = normalize_source(&src, &base_name);
 
     let arch = std::env::consts::ARCH.to_string();
