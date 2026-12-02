@@ -18,7 +18,6 @@ optimisation*. 0ass propose, l'humain décide, la machine mesure.
 - [Démarrage rapide](#démarrage-rapide)
 - [Générer de l'assembleur (action Assembleur)](#générer-de-lassembleur-action-assembleur)
 - [Structure des rapports](#structure-des-rapports)
-- [Dépannage des erreurs courantes](#dépannage-des-erreurs-courantes)
 - [Le profil projet : `0ass.toml`](#le-profil-projet-0ass.toml)
 - [Règles de compatibilité](#règles-de-compatibilité)
 - [Les langues](#les-langues)
@@ -142,21 +141,6 @@ Le dossier de rapport est créé **hors du projet analysé** :
 ├── logs/             # journaux d'exécution
 └── asm/              # fichiers assembleurs générés (*.s)
 ```
-
----
-
-## Dépannage des erreurs courantes
-
-| Erreur | Cause probable | Solution |
-|---|---|---|
-| `os error 2: The system cannot find the file specified.` | Chemin de fichier source incorrect ou `manifest.json` introuvable | Le chemin source est résolu via fallback (`project` → `manifest.root`). Le `manifest.json` est maintenant lu depuis `report_dir`. |
-| `E0425: cannot find type 'X'` | Type manquant dans le `gen.rs` isolé | Résolu : tous les types publics du dossier sont injectés + résolution récursive des dépendances. |
-| `E0428: the name 'X' is defined multiple times` | Même type défini dans plusieurs fichiers | Résolu : déduplication globale par nom, premier trouvé gardé. |
-| `E0609: no field 'trigger' on type &X` | Mauvais type injecté (autre fichier) | Résolu : le fichier source de la fonction est prioritaire dans l'ordre de concaténation. |
-| `E0433: cannot find module 'X'` | Module manquant (`crate::mods`, `crate::config`) | Résolu : injection itérative de `mod X { ... }` depuis le fichier `.rs` correspondant. |
-| `E0425: cannot find function 'X'` | Appel de fonction externe | Résolu : injection itérative de la définition `fn X` depuis les fichiers du projet. |
-| `dépend de crates externes` | `anyhow`, `serde`, etc. | **Limite fondamentale** : impossible dans un crate isolé. Message clair affiché. |
-| `nom de fonction inattendu : attr_any != attr_any_portable` | Suffixes `_portable` accumulés | Résolu : `strip_all_portable` appliqué des deux côtés (signature + candidat). |
 
 ---
 
