@@ -995,15 +995,32 @@ fn read_package_name(crate_root: &Path) -> Result<String> {
     bail!("aucun champ 'name' trouvé dans {}", cargo_toml.display())
 }
 
-/// Trouve le dossier contenant Cargo.toml en remontant depuis un fichier source.
-fn find_cargo_root(file_rel: &str, project_root: &Path) -> Option<PathBuf> {
-    let file_path = project_root.join(file_rel);
-    let mut dir = file_path.parent()?;
-    for _ in 0..20 {
+/// Trouve le dossier contenant `Cargo.toml` en remontant depuis un chemin donné
+/// (fichier ou dossier). On part du **fichier source réellement résolu** plutôt
+/// que du `project` fourni : cela reste correct même si le projet passé par
+/// l'appelant diffère de la racine du manifeste (ex. dossiers imbriqués de même
+/// nom).
+fn find_cargo_root_from(path: &Path) -> Option<PathBuf> {
+    let mut dir = if path.is_dir() { path } else { path.parent()? };
+    for _ in 0..30 {
         if dir.join("Cargo.toml").is_file() {
             return Some(dir.to_path_buf());
         }
         dir = dir.parent()?;
+    }
+    None
+}
+
+/// Résout le chemin d'un fichier source : d'abord depuis le projet, puis depuis
+/// la racine du manifeste (utile quand l'appelant et le manifeste divergent).
+fn resolve_source_path(project: &Path, manifest_root: &str, file_rel: &str) -> Option<PathBuf> {
+    let from_project = project.join(file_rel);
+    if from_project.is_file() {
+        return Some(from_project);
+    }
+    let from_manifest = PathBuf::from(manifest_root).join(file_rel);
+    if from_manifest.is_file() {
+        return Some(from_manifest);
     }
     None
 }
@@ -1024,18 +1041,22 @@ fn generate_asm_via_whole_crate(
     sig: &FnSig,
     progress: Option<Arc<Mutex<Vec<String>>>>,
 ) -> Result<String> {
-    let src_path = if project.join(&candidate.file).is_file() {
-        project.join(&candidate.file)
-    } else {
-        let from_manifest = PathBuf::from(&manifest.project.root).join(&candidate.file);
-        if from_manifest.is_file() {
-            from_manifest
-        } else {
-            project.join(&candidate.file)
-        }
-    };
-    let crate_root = find_cargo_root(&candidate.file, project)
-        .ok_or_else(|| anyhow!("aucun Cargo.toml trouvé pour {}", candidate.file))?;
+    let src_path = resolve_source_path(project, &manifest.project.root, &candidate.file)
+        .ok_or_else(|| {
+            anyhow!(
+                "fichier source introuvable : {} (projet : {}, racine du manifeste : {})",
+                candidate.file,
+                project.display(),
+                manifest.project.root
+            )
+        })?;
+    let crate_root = find_cargo_root_from(&src_path).ok_or_else(|| {
+        anyhow!(
+            "aucun Cargo.toml au-dessus de {} (pour {})",
+            src_path.display(),
+            candidate.file
+        )
+    })?;
 
     let original = std::fs::read_to_string(&src_path)
         .with_context(|| format!("lecture de {}", src_path.display()))?;
@@ -1271,17 +1292,9 @@ fn gen_entry(
         )
     );
 
-    // Résolution robuste du chemin source
-    let src_path = if project.join(&candidate.file).is_file() {
-        project.join(&candidate.file)
-    } else {
-        let from_manifest = PathBuf::from(&manifest.project.root).join(&candidate.file);
-        if from_manifest.is_file() {
-            from_manifest
-        } else {
-            project.join(&candidate.file)
-        }
-    };
+    // Résolution robuste du chemin source (projet, puis racine du manifeste).
+    let src_path = resolve_source_path(project, &manifest.project.root, &candidate.file)
+        .ok_or_else(|| anyhow!("fichier source introuvable : {}", candidate.file))?;
     let src = std::fs::read_to_string(&src_path)
         .with_context(|| format!("lecture de {}", src_path.display()))?;
     let lines: Vec<&str> = src.lines().collect();
@@ -1520,16 +1533,8 @@ fn generate_inner(project: &Path, report_dir: &Path, id: &str, write_source: boo
         .find(|c| c.id == id)
         .ok_or_else(|| anyhow!("candidat {} introuvable dans le manifeste", id))?;
 
-    let src_path = if project.join(&candidate.file).is_file() {
-        project.join(&candidate.file)
-    } else {
-        let from_manifest = PathBuf::from(&manifest.project.root).join(&candidate.file);
-        if from_manifest.is_file() {
-            from_manifest
-        } else {
-            project.join(&candidate.file)
-        }
-    };
+    let src_path = resolve_source_path(project, &manifest.project.root, &candidate.file)
+        .ok_or_else(|| anyhow!("fichier source introuvable : {}", candidate.file))?;
     let src = std::fs::read_to_string(&src_path)
         .with_context(|| format!("lecture de {}", src_path.display()))?;
 
