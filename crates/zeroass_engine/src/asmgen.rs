@@ -1,27 +1,33 @@
 //! Génération d'une implémentation en assembleur pour un candidat.
 //!
 //! Le principe est celui du projet : **on ne casse jamais le code**.
-//!
-//! Pour une fonction « feuille » (pas d'appel externe, pas de générique, pas
-//! de méthode), on :
-//!
-//! 1. compile la fonction isolément avec `rustc --emit asm` (ABI C) ;
-//! 2. extrait son corps assembleur ;
-//! 3. renomme la fonction d'origine en `<nom>_portable` (repli) ;
-//!    et ajoute une implémentation `global_asm!` pour l'architecture courante,
-//!    plus un repli scalaire pour les autres architectures ;
-//! 4. **écrit la source modifiée directement** dans le projet analysé.
-//!
-//! Si la fonction n'est pas convertible sans risque (méthode, générique,
-//! appel externe, compilation isolée impossible), la génération est refusée
-//! avec un message clair : le fichier source n'est pas touché.
-
+use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{anyhow, bail, Context, Result};
 
 use zeroass_core::manifest::{Candidate, Manifest};
+
+/// Résultat de la génération.
+
+/// Résultat de la génération.
+
+static PROGRESS_MSGS: OnceLock<Arc<Mutex<Vec<String>>>> = OnceLock::new();
+
+pub fn progress_messages() -> Arc<Mutex<Vec<String>>> {
+    PROGRESS_MSGS.get_or_init(|| Arc::new(Mutex::new(Vec::new()))).clone()
+}
+
+pub fn clear_progress_messages() {
+    if let Some(p) = PROGRESS_MSGS.get() {
+        if let Ok(mut msgs) = p.lock() {
+            msgs.clear();
+        }
+    }
+}
 
 /// Résultat de la génération.
 #[derive(Debug, Clone)]
@@ -35,20 +41,6 @@ pub struct AsmOutcome {
 }
 
 /// Une fonction dont on a généré l'implémentation assembleur.
-#[derive(Debug, Clone)]
-pub struct GenFn {
-    /// Nom de la fonction d'origine.
-    pub fn_name: String,
-    /// Symbole assembleur dédié.
-    pub symbol: String,
-    /// Corps assembleur (instructions + ret).
-    pub body: String,
-    /// Bornes de la fonction dans la source (0-based, end exclusive).
-    pub start: usize,
-    pub end: usize,
-    /// Signature analysée.
-    pub sig: FnSig,
-}
 
 /// Signature analysée d'une fonction.
 #[derive(Debug, Clone)]
@@ -74,6 +66,23 @@ pub struct FnSig {
     /// Corps complet, accolades comprises.
     pub body: String,
 }
+
+/// Une fonction dont on a généré l'implémentation assembleur.
+#[derive(Debug, Clone)]
+pub struct GenFn {
+    /// Nom de la fonction d'origine.
+    pub fn_name: String,
+    /// Symbole assembleur dédié.
+    pub symbol: String,
+    /// Corps assembleur (instructions + ret).
+    pub body: String,
+    /// Bornes de la fonction dans la source (0-based, end exclusive).
+    pub start: usize,
+    pub end: usize,
+    /// Signature analysée.
+    pub sig: FnSig,
+}
+
 
 // ---------------------------------------------------------------------------
 // Analyse de la signature
@@ -481,6 +490,25 @@ fn extract_fn_definition(src: &str, name: &str) -> Option<String> {
     None
 }
 
+/// Extrait les `use` statements locaux (crate::, super::, self::) d'un texte source.
+/// Les crates externes (serde, tokio, etc.) sont ignorées — indisponibles dans le crate isolé.
+fn extract_local_use_statements(src: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in src.lines() {
+        let t = line.trim();
+        if !t.starts_with("use ") {
+            continue;
+        }
+        let is_local = t.starts_with("use crate::")
+            || t.starts_with("use super::")
+            || t.starts_with("use self::");
+        if is_local && !out.iter().any(|x| x == t) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
 /// Parse le stderr de rustc pour extraire le nom d'une fonction manquante.
 /// Pattern : "cannot find function `X` in this scope"
 fn extract_missing_function(stderr: &str) -> Option<String> {
@@ -812,6 +840,323 @@ fn rewrite_all(src: &str, entries: &[GenFn], arch: &str, asm_name: &str) -> Stri
 }
 
 // ---------------------------------------------------------------------------
+// Génération via le crate entier (fallback)
+// ---------------------------------------------------------------------------
+
+/// Lance `cargo build --release` en lisant stderr en temps réel
+/// pour compter les crates compilées et envoyer la progression.
+fn run_cargo_build_with_progress(
+    tmp_dir: &Path,
+    progress: Option<Arc<Mutex<Vec<String>>>>,
+) -> Result<(std::process::ExitStatus, String)> {
+    use std::io::{BufRead, BufReader};
+
+    let mut child = std::process::Command::new("cargo")
+        .args(["build", "--release"])
+        .current_dir(tmp_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .with_context(|| "cargo introuvable pour la compilation du crate entier")?;
+
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("impossible de capturer stderr de cargo"))?;
+    let mut reader = BufReader::new(stderr);
+    let mut line = String::new();
+    let mut compiling_count: usize = 0;
+    let mut full_stderr = String::new();
+
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break, // EOF
+            Ok(_) => {
+                let trimmed = line.trim();
+                full_stderr.push_str(&line);
+                full_stderr.push_str("
+");
+                if trimmed.starts_with("Compiling") {
+                    compiling_count += 1;
+                    send_progress(
+                        progress.clone(),
+                        &format!(
+                            "Compilation : {} crate(s) compilée(s)...",
+                            compiling_count
+                        )
+                    );
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let status = child.wait().with_context(|| "impossible d'attendre la fin de cargo")?;
+    Ok((status, full_stderr))
+}
+
+/// Lit le nom du package depuis le Cargo.toml d'un projet.
+/// Approche dynamique : pas de nom en dur, on lit le vrai fichier.
+fn read_package_name(crate_root: &Path) -> Result<String> {
+    let cargo_toml = crate_root.join("Cargo.toml");
+    let content = std::fs::read_to_string(&cargo_toml)
+        .with_context(|| format!("lecture de {}", cargo_toml.display()))?;
+    for line in content.lines() {
+        let t = line.trim();
+        if t.starts_with("name = ") {
+            let val = t["name = ".len()..].trim();
+            let val = val.trim_matches('"');
+            if !val.is_empty() {
+                return Ok(val.to_string());
+            }
+        }
+    }
+    bail!("aucun champ 'name' trouvé dans {}", cargo_toml.display())
+}
+
+/// Trouve le dossier contenant Cargo.toml en remontant depuis un fichier source.
+fn find_cargo_root(file_rel: &str, project_root: &Path) -> Option<PathBuf> {
+    let file_path = project_root.join(file_rel);
+    let mut dir = file_path.parent()?;
+    for _ in 0..20 {
+        if dir.join("Cargo.toml").is_file() {
+            return Some(dir.to_path_buf());
+        }
+        dir = dir.parent()?;
+    }
+    None
+}
+
+/// Génère l'assembleur d'une fonction en compilant tout le crate analysé.
+/// Utilisé quand la compilation isolée échoue à cause de dépendances externes.
+fn generate_asm_via_whole_crate(
+    project: &Path,
+    manifest: &Manifest,
+    candidate: &Candidate,
+    sig: &FnSig,
+    progress: Option<Arc<Mutex<Vec<String>>>>,
+) -> Result<String> {
+    use std::fs::{self, File};
+    use std::io::Write;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "0ass-whole-crate-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir)
+        .with_context(|| format!("création du dossier temporaire : {}", tmp_dir.display()))?;
+
+    // Trouver le dossier contenant Cargo.toml en remontant depuis le fichier source
+    let crate_root = find_cargo_root(&candidate.file, project)
+        .ok_or_else(|| anyhow!("aucun Cargo.toml trouvé pour {}", candidate.file))?;
+    let crate_path = crate_root
+        .display()
+        .to_string()
+        .replace('\\', "/");
+    // Lire le nom du package depuis le Cargo.toml du projet analysé
+    let pkg_name = read_package_name(&crate_root)?;
+
+    send_progress(progress.clone(), "Préparation du crate wrapper...");
+
+    // ── Cargo.toml du wrapper ──
+    let wrapper_cargo = format!(
+        r#"[package]
+name = "zer0gh0st-asm-wrapper"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+{pkg_name} = {{ path = "{crate_path}" }}"#,
+        pkg_name = pkg_name,
+        crate_path = crate_path
+    );
+    fs::write(tmp_dir.join("Cargo.toml"), &wrapper_cargo)?;
+
+    // ── src/lib.rs du wrapper ──
+    // On extrait les noms et types des paramètres depuis sig.params.
+    let params_decl: Vec<String> = sig
+        .params
+        .iter()
+        .map(|p| {
+            let colon = p.find(':').unwrap_or(p.len());
+            let name = p[..colon].trim();
+            let ty = p[colon + 1..].trim();
+            format!("{}: {}", name, ty)
+        })
+        .collect();
+
+    let params_call: Vec<String> = sig
+        .params
+        .iter()
+        .map(|p| {
+            let colon = p.find(':').unwrap_or(p.len());
+            let name = p[..colon].trim();
+            name.to_string()
+        })
+        .collect();
+
+    let ret = if sig.ret.is_empty() {
+        String::new()
+    } else {
+        sig.ret.clone()
+    };
+
+    let wrapper_lib = format!(
+        r#"use {pkg_name}::*;
+
+#[no_mangle]
+pub fn {base}({params}){ret} {{
+    {pkg_name}::{fn_name}(({args}))
+}}"#,
+        pkg_name = pkg_name,
+        base = base_name_from_sig(sig),
+        params = params_decl.join(", "),
+        ret = ret,
+        fn_name = candidate.fn_name,
+        args = params_call.join(", ")
+    );
+
+    fs::create_dir_all(tmp_dir.join("src"))?;
+    fs::write(tmp_dir.join("src").join("lib.rs"), &wrapper_lib)?;
+
+    send_progress(progress.clone(), &format!("Compilation du crate entier (cargo build --release)..."));
+    let (build_status, build_stderr) = run_cargo_build_with_progress(&tmp_dir, progress.clone())?;
+    if !build_status.success() {
+        bail!(
+            "échec de la compilation du crate entier pour {} : {}",
+            candidate.fn_name,
+            build_stderr
+        );
+    }
+
+    send_progress(progress.clone(), "Génération de l'assembleur (cargo rustc --emit asm)...");
+
+    // ── Génération de l'asm ──
+    let asm_output = std::process::Command::new("cargo")
+        .args([
+            "rustc",
+            "--release",
+            "--",
+            "--emit",
+            "asm",
+        ])
+        .current_dir(&tmp_dir)
+        .output()
+        .with_context(|| "cargo rustc introuvable")?;
+    if !asm_output.status.success() {
+        let stderr = String::from_utf8_lossy(&asm_output.stderr);
+        bail!(
+            "échec de la génération asm du crate entier pour {} : {}",
+            candidate.fn_name,
+            stderr.lines().take(10).collect::<Vec<_>>().join("\n")
+        );
+    }
+
+    // ── Trouver le fichier .s généré ──
+    let asm_file = find_asm_file(&tmp_dir, &pkg_name)?;
+    let asm_text = fs::read_to_string(&asm_file)
+        .with_context(|| format!("lecture de {}", asm_file.display()))?;
+
+    // ── Extraire le symbole #[no_mangle] ──
+    let symbol_name = base_name_from_sig(sig);
+    let body = extract_symbol_from_asm(&asm_text, &symbol_name)
+        .ok_or_else(|| {
+            anyhow!(
+                "symbole {} non trouvé dans l'asm du crate entier",
+                symbol_name
+            )
+        })?;
+
+    Ok(body)
+}
+
+/// Extrait le nom de base d'une fonction depuis sa signature.
+fn base_name_from_sig(sig: &FnSig) -> String {
+    sig.name.strip_suffix("_portable").unwrap_or(&sig.name).to_string()
+}
+
+/// Trouve le fichier .s généré par cargo rustc --emit asm.
+/// Cherche spécifiquement le fichier du wrapper (nom contenant le package).
+fn find_asm_file(tmp_dir: &Path, pkg_name: &str) -> Result<PathBuf> {
+    // D'abord chercher un fichier contenant le nom du package (le wrapper)
+    for subdir in ["target/release/deps", "target/release"] {
+        let dir = tmp_dir.join(subdir);
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let path = e.path();
+                if let Some(ext) = path.extension() {
+                    if ext == "s" || ext == "o" {
+                        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                            if name.contains(pkg_name) || name.contains("wrapper") {
+                                return Ok(path);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Fallback : premier fichier .s ou .o trouvé
+    for subdir in ["target/release/deps", "target/release"] {
+        let dir = tmp_dir.join(subdir);
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let path = e.path();
+                if path.extension().map(|x| x == "s").unwrap_or(false)
+                    || path.extension().map(|x| x == "o").unwrap_or(false)
+                {
+                    return Ok(path);
+                }
+            }
+        }
+    }
+    bail!("aucun fichier .s trouvé dans le crate entier pour {}", pkg_name)
+}
+
+/// Extrait le corps assembleur d'un symbole donné depuis le texte asm.
+fn extract_symbol_from_asm(asm: &str, symbol: &str) -> Option<String> {
+    let needle = format!("{symbol}:");
+    let lines: Vec<&str> = asm.lines().collect();
+    let start = lines.iter().position(|l| l.trim() == needle)?;
+    let mut out = Vec::new();
+    for line in &lines[start + 1..] {
+        let t = line.trim();
+        if t.starts_with(".size") || t.starts_with(".ident") || t.starts_with(".section") {
+            break;
+        }
+        if t.starts_with("ret") {
+            out.push(line.to_string());
+            break;
+        }
+        out.push(line.to_string());
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out.join("\n"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Envoi de messages de progression
+// ---------------------------------------------------------------------------
+
+/// Envoie un message de progression si un canal est disponible.
+fn send_progress(progress: Option<Arc<Mutex<Vec<String>>>>, msg: &str) {
+    if let Some(p) = progress {
+        if let Ok(mut msgs) = p.lock() {
+            msgs.push(msg.to_string());
+            let len = msgs.len();
+            if len > 50 {
+                msgs.drain(..len - 50);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Génération transitive : une fonction peut appeler d'autres fonctions du
 // projet. On génère alors l'asm pour toute la chaîne (feuilles comprises).
 // ---------------------------------------------------------------------------
@@ -823,6 +1168,7 @@ fn gen_entry(
     candidate: &Candidate,
     visited: &mut Vec<String>,
     out: &mut Vec<GenFn>,
+    progress: Option<Arc<Mutex<Vec<String>>>>,
 ) -> Result<GenFn> {
     if visited.contains(&candidate.fn_name) {
         bail!(
@@ -831,6 +1177,16 @@ fn gen_entry(
         );
     }
     visited.push(candidate.fn_name.clone());
+    send_progress(
+        progress.clone(),
+        &format!(
+            "Analyse de {} ({}:{}-{})",
+            candidate.fn_name,
+            candidate.file,
+            candidate.start_line,
+            candidate.end_line
+        )
+    );
 
     // Résolution robuste du chemin source
     let src_path = if project.join(&candidate.file).is_file() {
@@ -891,6 +1247,8 @@ fn gen_entry(
         sig.ret,
         sig.body
     );
+
+    send_progress(progress.clone(), &format!("Compilation isolée de {}", candidate.fn_name));
 
     let mut compiled_asm: Option<String> = None;
     let mut attempt = 0usize;
@@ -957,18 +1315,36 @@ fn gen_entry(
         if resolved {
             continue;
         }
-        // Si rien n'a été résolu, vérifier si c'est une crate externe (impossible à injecter)
-        if !resolved
-            && (stderr.contains("unresolved module or unlinked crate")
-                || stderr.contains("cannot find module or crate")
-                || stderr.contains("unresolved import")
-                || stderr.contains("unresolved crate"))
-        {
+        // Si rien n'a été résolu, fallback : compiler tout le crate avec Cargo
+        // (gère anyhow, serde, tokio, etc. qui ne peuvent pas être injectées)
+        if !resolved {
             let _ = std::fs::remove_dir_all(&tmp);
-            bail!(
-                "la fonction {} dépend de crates externes et ne peut pas être compilée isolément",
-                candidate.fn_name
-            );
+            let body = generate_asm_via_whole_crate(project, manifest, candidate, &sig, progress.clone())?;
+            let calls = collect_calls(&body);
+
+            let entry = GenFn {
+                fn_name: base_name.clone(),
+                symbol: base_name_from_sig(&sig),
+                body: body.clone(),
+                start,
+                end,
+                sig: sig.clone(),
+            };
+            out.push(entry.clone());
+
+            if !calls.is_empty() {
+                for c in calls {
+                    let sub = manifest
+                        .candidates
+                        .iter()
+                        .find(|cand| cand.fn_name == c && cand.lang == "rust")
+                        .cloned();
+                    if let Some(sub) = sub {
+                        gen_entry(project, manifest, &sub, visited, out, progress.clone())?;
+                    }
+                }
+            }
+            return Ok(entry);
         }
         let _ = std::fs::remove_dir_all(&tmp);
         bail!(
@@ -1001,10 +1377,11 @@ fn gen_entry(
                 .find(|cand| cand.fn_name == c && cand.lang == "rust")
                 .cloned();
             if let Some(sub) = sub {
-                gen_entry(project, manifest, &sub, visited, out)?;
+                gen_entry(project, manifest, &sub, visited, out, progress.clone())?;
             }
         }
     }
+    send_progress(progress.clone(), &format!("✓ {} généré", candidate.fn_name));
     Ok(entry)
 }
 
@@ -1063,8 +1440,16 @@ fn generate_inner(project: &Path, report_dir: &Path, id: &str, write_source: boo
     let arch = std::env::consts::ARCH.to_string();
     let asm_name = format!("{}_{}.s", base_name, arch);
 
+    let progress = Arc::new(Mutex::new(Vec::<String>::new()));
     let mut entries: Vec<GenFn> = Vec::new();
-    let top = gen_entry(project, &manifest, candidate, &mut Vec::new(), &mut entries)?;
+    let top = gen_entry(
+        project,
+        &manifest,
+        candidate,
+        &mut Vec::new(),
+        &mut entries,
+        Some(progress),
+    )?;
 
     let modified = rewrite_all(&src_norm, &entries, &arch, &asm_name);
 

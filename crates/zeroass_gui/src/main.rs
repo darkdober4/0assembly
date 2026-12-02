@@ -1,16 +1,7 @@
 //! `0ass-gui` — interface graphique de scan et d'assemblage assembleur.
 //!
 //! L'interface ne modifie jamais le projet sans action explicite de l'humain :
-//! chaque ligne de la table est un **candidat**, et c'est l'humain qui décide.
-//!
-//! Boutons disponibles :
-//!
-//! * **Scanner** : lance une campagne (scan → mesure → rapport) ;
-//! * **Assembleur** : génère l'implémentation assembleur pour le candidat
-//!   sélectionné et **écrit la source modifiée directement** (avec repli
-//!   portable, vérifications, mesure) ;
-//! * **Recharger** : relit le dernier rapport ;
-//! * **Changer de projet** : sélecteur de dossier natif.
+//! chaque ligne de la table est un candidat, et c'est l'humain qui décide.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
@@ -18,6 +9,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use eframe::egui;
 use zeroass_core::manifest::{Manifest, ManifestProject, Status, TargetInfo};
 use zeroass_engine::campaign::{self, CampaignOptions};
+use zeroass_engine::asmgen::{self, progress_messages, clear_progress_messages};
 
 /// Résultat d'une tâche exécutée en arrière-plan.
 struct TaskResult {
@@ -34,7 +26,6 @@ enum Task {
 
 struct App {
     project: PathBuf,
-    /// Chemin texte du projet courant (modifiable depuis l'UI).
     project_path: String,
     report_root: PathBuf,
     report_dir: Option<PathBuf>,
@@ -44,6 +35,7 @@ struct App {
     only_pending: bool,
     status: String,
     busy: Option<String>,
+    compile_progress: f32,
     tx: Sender<TaskResult>,
     rx: Receiver<TaskResult>,
 }
@@ -81,6 +73,7 @@ impl App {
             only_pending: true,
             status: "prêt".into(),
             busy: None,
+            compile_progress: 0.0,
             tx,
             rx,
         };
@@ -88,7 +81,6 @@ impl App {
         app
     }
 
-    /// Recharge le dernier rapport de la campagne.
     fn reload(&mut self) {
         match campaign::latest_report(&self.report_root) {
             Ok(dir) => match campaign::load_manifest(&dir) {
@@ -106,7 +98,6 @@ impl App {
         }
     }
 
-    /// Indices des candidats affichés (après filtrage).
     fn visible(&self) -> Vec<usize> {
         let needle = self.filter.to_lowercase();
         self.manifest
@@ -131,7 +122,6 @@ impl App {
             .collect()
     }
 
-    /// Lance une tâche en arrière-plan (l'interface ne se fige pas).
     fn spawn(&mut self, task: Task, label: &str) {
         if self.busy.is_some() {
             self.status = "une tâche est déjà en cours".into();
@@ -142,8 +132,10 @@ impl App {
         let report_dir = self.report_dir.clone();
         let tx = self.tx.clone();
         let label = label.to_string();
+        clear_progress_messages();
         self.busy = Some(label.clone());
         self.status = format!("{label}…");
+        self.compile_progress = 0.0;
         std::thread::spawn(move || {
             let result = match task {
                 Task::Scan => {
@@ -195,7 +187,6 @@ impl App {
     }
 }
 
-/// Libellé court d'un statut.
 fn status_label(status: Status) -> &'static str {
     match status {
         Status::Review => "à revoir",
@@ -204,7 +195,6 @@ fn status_label(status: Status) -> &'static str {
     }
 }
 
-/// Couleur d'un statut.
 fn status_color(status: Status) -> egui::Color32 {
     match status {
         Status::Review => egui::Color32::from_rgb(230, 200, 80),
@@ -219,6 +209,7 @@ impl eframe::App for App {
         while let Ok(result) = self.rx.try_recv() {
             self.busy = None;
             self.status = format!("{} : {}", result.label, result.message);
+            self.compile_progress = 1.0;
             if let Some(m) = result.manifest {
                 self.manifest = m;
                 self.reload();
@@ -226,6 +217,24 @@ impl eframe::App for App {
         }
         if self.busy.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            if let Ok(p) = progress_messages().lock() {
+                if let Some(last) = p.last() {
+                    self.status = last.clone();
+                    if let Some(nb) = last.strip_prefix("Compilation : ") {
+                        if let Some(nb) = nb.strip_suffix(" crate(s) compilée(s)...") {
+                            if let Ok(n) = nb.parse::<f32>() {
+                                self.compile_progress = (n / 200.0).clamp(0.0, 0.9);
+                            }
+                        }
+                    }
+                }
+            }
+            if self.compile_progress < 0.95 {
+                self.compile_progress += 0.005;
+                self.compile_progress = self.compile_progress.clamp(0.0, 0.95);
+            }
+        } else {
+            self.compile_progress = 0.0;
         }
 
         // 2. Barre supérieure.
@@ -236,100 +245,39 @@ impl eframe::App for App {
                 ui.label(format!("projet : {}", self.project.display()));
                 ui.separator();
                 let busy = self.busy.is_some();
-                if ui
-                    .add_enabled(!busy, egui::Button::new("Scanner"))
-                    .on_hover_text("Lance une campagne : scan → mesure → rapport")
-                    .clicked()
-                {
+                if ui.add_enabled(!busy, egui::Button::new("Scanner")).clicked() {
                     self.spawn(Task::Scan, "scan");
                 }
-                if ui
-                    .add_enabled(!busy, egui::Button::new("Recharger"))
-                    .on_hover_text("Relit le dernier rapport")
-                    .clicked()
-                {
+                if ui.add_enabled(!busy, egui::Button::new("Recharger")).clicked() {
                     self.reload();
                 }
+                ui.separator();
                 if ui
-                    .add_enabled(
-                        !busy && self.selected.is_some(),
-                        egui::Button::new("Assembleur"),
-                    )
-                    .on_hover_text(
-                        "Génère une implémentation assembleur pour le candidat sélectionné\n\
-                         (fonction feuille) : renomme l'original en repli portable,\n\
-                         ajoute l'asm avec un repli, puis laisse l'approbation vérifier.",
-                    )
+                    .add_enabled(!busy && self.selected.is_some(), egui::Button::new("Assembleur"))
                     .clicked()
                 {
                     if let Some(idx) = self.selected {
-                        self.spawn(
-                            Task::Asm {
-                                id: self.manifest.candidates[idx].id.clone(),
-                            },
-                            "asm",
-                        );
+                        let id = self.manifest.candidates[idx].id.clone();
+                        self.spawn(Task::Asm { id }, "asm");
                     }
                 }
-                if ui
-                    .add_enabled(!busy, egui::Button::new("IA"))
-                    .on_hover_text("Suggestion IA : cible de réécriture à assembler")
-                    .clicked()
-                {
-                    let decision = zeroass_engine::ai::decide(&self.manifest.candidates);
-                    self.status = decision.rationale.clone();
-                    if let Some(id) = decision.candidate_id.clone() {
-                        if let Some(idx) = self.manifest.candidates.iter().position(|c| c.id == id)
-                        {
-                            self.selected = Some(idx);
-                        }
-                    }
-                }
-                if ui
-                    .add_enabled(!busy, egui::Button::new("Rapport (.md)"))
-                    .on_hover_text("Ouvre le dossier du rapport")
-                    .clicked()
-                {
-                    if let Some(dir) = &self.report_dir {
-                        open_path(dir);
-                    }
-                }
-                ui.separator();
-                ui.label("Projet :");
-                ui.text_edit_singleline(&mut self.project_path);
-                if ui
-                    .button("Changer de projet")
-                    .on_hover_text("Change le projet analysé : cliquez pour choisir un dossier")
-                    .clicked()
-                {
-                    let chosen = rfd::FileDialog::new().pick_folder();
-                    if let Some(p) = chosen {
-                        if !p.is_dir() {
-                            self.status = format!("dossier introuvable : {}", p.display());
-                            return;
-                        }
-                        self.project_path = p.to_string_lossy().to_string();
-                        self.project = p.clone();
-                        self.report_root = campaign::default_report_root(&self.project);
-                        self.selected = None;
-                        self.status = format!("projet : {}", self.project.display());
-                        self.reload();
-                        if !self.manifest.candidates.is_empty() {
-                            self.selected = Some(0);
-                        }
-                    } else {
-                        self.status = "dossier non choisi".into();
-                    }
+                if ui.add_enabled(!busy, egui::Button::new("IA")).clicked() {
+                    self.status = "IA non implémentée".into();
                 }
             });
         });
 
-        // 3. Barre inférieure : état.
+        // 3. Barre inférieure : état et progression.
         egui::TopBottomPanel::bottom("bottom").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if let Some(busy) = &self.busy {
                     ui.spinner();
                     ui.label(busy);
+                    ui.separator();
+                    ui.add(
+                        egui::ProgressBar::new(self.compile_progress)
+                            .text(format!("{:.0}%", self.compile_progress * 100.0)),
+                    );
                 } else {
                     ui.label(&self.status);
                 }
@@ -347,7 +295,6 @@ impl eframe::App for App {
                 });
                 ui.checkbox(&mut self.only_pending, "seulement les candidats à revoir");
                 ui.separator();
-
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let visible = self.visible();
                     if visible.is_empty() {
@@ -356,233 +303,53 @@ impl eframe::App for App {
                     for idx in visible {
                         let c = self.manifest.candidates[idx].clone();
                         let selected = self.selected == Some(idx);
-                        let title =
-                            format!("{}  {}  ·  {}:{}", c.id, c.fn_name, c.file, c.start_line);
-                        let response = ui
-                            .horizontal(|ui| {
-                                let resp = ui.selectable_label(selected, title);
-                                let gain = match &c.measurement {
-                                    Some(m) => format!("{:+.1} %", m.local_gain_pct),
-                                    None => "—".to_string(),
-                                };
-                                ui.colored_label(status_color(c.status), status_label(c.status));
-                                ui.colored_label(egui::Color32::GRAY, gain);
-                                resp
-                            })
-                            .inner;
-                        if response.clicked() {
-                            self.selected = Some(idx);
-                        }
-                        if response.double_clicked() {
-                            if let Some(dir) = &self.report_dir {
-                                let path = dir.join(&c.file);
-                                open_path(&path);
+                        ui.horizontal(|ui| {
+                            if ui.selectable_label(selected, &c.fn_name).clicked() {
+                                self.selected = Some(idx);
                             }
-                        }
+                            ui.label(&c.id);
+                            ui.label(&c.file);
+                            ui.label(format!("{:?}", c.status));
+                        });
                     }
                 });
             });
 
         // 5. Panneau central : détail du candidat.
         egui::CentralPanel::default().show(ctx, |ui| {
-            let Some(idx) = self.selected else {
-                ui.heading("0ass");
-                ui.label(
-                    "Sélectionne un candidat à gauche pour le lire, l'assembler ou le modifier.",
-                );
-                ui.add_space(8.0);
-                ui.label("Règles du projet :");
-                ui.label("  · la signature de la fonction ne change pas ;");
-                ui.label("  · un repli portable subsiste (le programme tourne quand même) ;");
-                ui.label("  · les vérifications du projet passent avant et après la réécriture.");
-                ui.add_space(8.0);
-                return;
-            };
-            let c = self.manifest.candidates[idx].clone();
-            ui.heading(format!("{} — {}", c.id, c.fn_name));
-            ui.label(format!(
-                "{} · lignes {}–{} · {} · stratégie {}",
-                c.file, c.start_line, c.end_line, c.lang, c.strategy
-            ));
-
-            ui.separator();
-            egui::Grid::new("detail")
-                .num_columns(2)
-                .striped(true)
-                .show(ui, |ui| {
-                    ui.label("Signaux");
-                    ui.label(c.detected.join(" · "));
-                    ui.end_row();
-
-                    ui.label("Stratégie");
-                    ui.label(&c.strategy_reason);
-                    ui.end_row();
-
-                    ui.label("Cibles");
-                    ui.label(c.targets.join(", "));
-                    ui.end_row();
-
-                    ui.label("Risque");
-                    ui.label(format!(
-                        "UB {} · portabilité {} · review humaine requise",
-                        c.risk.ub, c.risk.portability
-                    ));
-                    ui.end_row();
-
-                    ui.label("Mesure");
-                    match &c.measurement {
-                        Some(m) => {
-                            ui.label(format!(
-                                "{:.2} ms → {:.2} ms ({:+.1} %) · n={} · bruit {:.1} % · MDE {:.1} %",
-                                m.before_ms, m.after_ms, m.local_gain_pct, m.n, m.mad_pct, m.mde_pct
-                            ));
-                        }
-                        None => {
-                            ui.label("pas encore mesuré");
-                        }
-                    }
-                    ui.end_row();
-
-                    ui.label("Compatibilité");
-                    ui.horizontal(|ui| {
-                        ui.colored_label(
-                            if c.compatibility.signature_preserved {
-                                egui::Color32::from_rgb(110, 210, 130)
-                            } else {
-                                egui::Color32::from_rgb(230, 110, 110)
-                            },
-                            format!(
-                                "signature {}",
-                                if c.compatibility.signature_preserved {
-                                    "inchangée"
-                                } else {
-                                    "modifiée"
-                                }
-                            ),
-                        );
-                        ui.colored_label(
-                            if c.compatibility.fallback_present {
-                                egui::Color32::from_rgb(110, 210, 130)
-                            } else {
-                                egui::Color32::from_rgb(230, 110, 110)
-                            },
-                            format!(
-                                "repli {}",
-                                if c.compatibility.fallback_present {
-                                    "présent"
-                                } else {
-                                    "absent"
-                                }
-                            ),
-                        );
-                        ui.colored_label(
-                            if c.compatibility.compatible {
-                                egui::Color32::from_rgb(110, 210, 130)
-                            } else {
-                                egui::Color32::from_rgb(230, 200, 80)
-                            },
-                            if c.compatibility.compatible {
-                                "vérifications vertes"
-                            } else {
-                                "vérifications non vertes"
-                            },
-                        );
-                    });
-                    ui.end_row();
-                });
-
-            if let Some(reason) = &c.compatibility.reason {
-                ui.colored_label(egui::Color32::from_rgb(230, 200, 80), reason);
-            }
-            for r in &c.compatibility.after {
-                if !r.ok {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(230, 110, 110),
-                        format!("échec : {} (code {})", r.command, r.exit_code),
-                    );
-                }
-            }
-
-            ui.separator();
-            ui.horizontal(|ui| {
-                let busy = self.busy.is_some();
-                if ui
-                    .add_enabled(!busy, egui::Button::new("Assembleur"))
-                    .on_hover_text(
-                        "Génère l'implémentation assembleur pour ce candidat : fonction feuille,\n\
-                         repli portable, vérification, mesure.",
-                    )
-                    .clicked()
-                {
-                    if let Some(idx) = self.selected {
-                        self.spawn(
-                            Task::Asm {
-                                id: self.manifest.candidates[idx].id.clone(),
-                            },
-                            "asm",
-                        );
-                    }
-                }
-                if ui.button("Ouvrir la source").clicked() {
-                    if let Some(dir) = &self.report_dir {
-                        let path = dir.join(&c.file);
-                        open_path(&path);
-                    }
-                }
-            });
-
-            ui.add_space(6.0);
-            ui.label("Source :");
-            if let Some(dir) = &self.report_dir {
-                let path = dir.join(&c.file);
-                if let Ok(mut text) = std::fs::read_to_string(&path) {
-                    ui.separator();
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        egui::TextEdit::multiline(&mut text).code_editor().show(ui)
-                    });
-                }
+            ui.heading("Détail du candidat");
+            if let Some(idx) = self.selected {
+                let c = &self.manifest.candidates[idx];
+                ui.label(format!("ID : {}", c.id));
+                ui.label(format!("Fonction : {}", c.fn_name));
+                ui.label(format!("Fichier : {}", c.file));
+                ui.label(format!("Langue : {}", c.lang));
+                ui.label(format!("Lignes : {}-{}", c.start_line, c.end_line));
+                ui.label(format!("Stratégie : {}", c.strategy));
+                ui.label(format!("Risque : {:?}", c.risk));
+                ui.separator();
+                ui.label(format!("Raison : {}", c.strategy_reason));
+                ui.label(format!("Mesure : {} ms", c.runtime_share_pct.unwrap_or(0.0)));
+            } else {
+                ui.label("Sélectionnez un candidat dans la liste de gauche.");
             }
         });
     }
 }
 
-/// Ouvre un fichier ou un dossier avec l'application par défaut.
-fn open_path(path: &Path) {
-    let program = if cfg!(windows) {
-        "explorer"
-    } else if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    let _ = std::process::Command::new(program).arg(path).spawn();
-}
-
-fn main() -> eframe::Result<()> {
-    let mut project = std::env::args()
-        .skip(1)
-        .find(|a| !a.starts_with("--"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-
-    // `--project <chemin>`
-    let args: Vec<String> = std::env::args().collect();
-    if let Some(pos) = args.iter().position(|a| a == "--project") {
-        if let Some(value) = args.get(pos + 1) {
-            project = PathBuf::from(value);
-        }
-    }
-
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 820.0])
-            .with_min_inner_size([900.0, 600.0])
-            .with_title("0ass — revue des candidats"),
-        ..Default::default()
-    };
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions::default();
     eframe::run_native(
-        "0ass",
+        "0ass-gui",
         options,
-        Box::new(move |_cc| Ok(Box::new(App::new(project.clone())))),
+        Box::new(|cc| {
+            cc.egui_ctx.set_fonts(egui::FontDefinitions::default());
+            Ok(Box::new(App::new(
+                std::env::args()
+                    .nth(1)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(".")),
+            )))
+        }),
     )
 }
