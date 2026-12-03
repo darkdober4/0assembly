@@ -22,6 +22,18 @@ pub struct ProjectProfile {
     pub verify: VerifyInfo,
     #[serde(default)]
     pub profile: PlatformProfiles,
+    #[serde(default)]
+    pub asm: AsmInfo,
+}
+
+/// Réglages de la génération assembleur.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AsmInfo {
+    /// Jeu d'instructions pour l'extraction de l'assembleur :
+    /// `generic` (défaut, portable) ou `native` (AVX2/FMA… de la machine,
+    /// protégé par une détection à l'exécution + repli portable).
+    #[serde(default)]
+    pub target_cpu: Option<String>,
 }
 
 /// Commandes de vérification exécutées avant et après chaque réécriture.

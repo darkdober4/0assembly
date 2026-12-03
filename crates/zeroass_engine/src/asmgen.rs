@@ -10,10 +10,33 @@ use std::sync::{Arc, Mutex, OnceLock};
 use anyhow::{anyhow, bail, Context, Result};
 
 use zeroass_core::manifest::{Candidate, Manifest};
+use zeroass_core::profile::ProjectProfile;
 
 /// Résultat de la génération.
 
 /// Résultat de la génération.
+
+/// Jeu d'instructions demandé pour l'extraction (`native`, `x86-64-v3`…).
+/// `None` = générique (portable).
+static ASM_TARGET_CPU: Mutex<Option<String>> = Mutex::new(None);
+
+fn set_asm_target_cpu(value: Option<String>) {
+    if let Ok(mut guard) = ASM_TARGET_CPU.lock() {
+        *guard = value;
+    }
+}
+
+fn asm_target_cpu() -> Option<String> {
+    ASM_TARGET_CPU.lock().ok().and_then(|g| g.clone())
+}
+
+/// Vrai si l'asm est compilé pour un jeu d'instructions plus large que le
+/// x86-64 générique (nécessite une détection à l'exécution + repli).
+fn asm_native_enabled() -> bool {
+    asm_target_cpu()
+        .map(|v| v != "generic")
+        .unwrap_or(false)
+}
 
 static PROGRESS_MSGS: OnceLock<Arc<Mutex<Vec<String>>>> = OnceLock::new();
 
@@ -1071,6 +1094,9 @@ fn build_replacement(entry: &GenFn, arch: &str) -> String {
     let unsafe_kw = if sig.is_unsafe { "unsafe " } else { "" };
     let body = &sig.body;
     let asm = naked_asm_block(&entry.body, symbol);
+    // Asm compilé pour un jeu d'instructions plus large (AVX2/FMA) : il faut une
+    // détection à l'exécution et un repli compilé génériquement.
+    let native = asm_native_enabled() && arch == "x86_64";
 
     // Données référencées (chaînes, tables de saut…) : émises dans un bloc
     // `global_asm!` séparé, référencées par le code via le même préfixe.
@@ -1083,6 +1109,50 @@ fn build_replacement(entry: &GenFn, arch: &str) -> String {
             data = asm_string_block(&prefix_labels(&entry.data, symbol)),
         )
     };
+
+    if native {
+        return format!(
+            r#"// 0ass : repli portable (corps d'origine, inchangé).
+#[cfg(not(target_arch = "{arch}"))]
+{vis_kw}{unsafe_kw}fn {name}({params}){ret} {body}
+
+// 0ass : repli local, compilé génériquement (CPU sans AVX2/FMA).
+#[cfg(target_arch = "{arch}")]
+{vis_kw}{unsafe_kw}fn {name}_portable({params}){ret} {body}
+
+// 0ass : implémentation assembleur ({arch}, jeu d'instructions natif).
+#[cfg(target_arch = "{arch}")]
+#[allow(improper_ctypes_definitions)]
+#[unsafe(naked)]
+{unsafe_kw}extern "C" fn {symbol}({naked_params}){ret} {{
+    core::arch::naked_asm!(
+{asm}    );
+}}
+{data_block}
+// 0ass : wrapper — signature inchangée ; natif si le CPU le permet, sinon repli.
+#[cfg(target_arch = "{arch}")]
+{vis_kw}{unsafe_kw}fn {name}({params}){ret} {{
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {{
+        {symbol}({args})
+    }} else {{
+        {name}_portable({args})
+    }}
+}}
+"#,
+            vis_kw = vis_kw,
+            unsafe_kw = unsafe_kw,
+            name = name,
+            params = params,
+            ret = sig.ret,
+            body = body,
+            symbol = symbol,
+            naked_params = naked_params,
+            asm = asm,
+            data_block = data_block,
+            args = args,
+            arch = arch,
+        );
+    }
 
     format!(
         r#"// 0ass : repli portable (corps d'origine, inchangé) — utilisé si le chemin
@@ -1398,6 +1468,14 @@ fn build_and_extract_once(
     let mut args: Vec<&str> = vec!["rustc"];
     args.extend_from_slice(target);
     args.extend_from_slice(&["--release", "--", "--emit", "asm"]);
+    let cpu_flag;
+    if let Some(cpu) = asm_target_cpu() {
+        if cpu != "generic" {
+            cpu_flag = format!("target-cpu={cpu}");
+            args.push("-C");
+            args.push(&cpu_flag);
+        }
+    }
 
     let mut cmd = std::process::Command::new("cargo");
     cmd.args(&args)
@@ -1703,16 +1781,22 @@ fn gen_entry(
         std::fs::write(&gen_rs, &standalone)
             .with_context(|| format!("écriture de {}", tmp.display()))?;
         let gen_s = tmp.join("gen.s");
-        let output = Command::new("rustc")
-            .args([
-                "--crate-type",
-                "lib",
-                "--emit",
-                "asm",
-                "-O",
-                "--edition",
-                "2021",
-            ])
+        let mut rustc = Command::new("rustc");
+        rustc.args([
+            "--crate-type",
+            "lib",
+            "--emit",
+            "asm",
+            "-O",
+            "--edition",
+            "2021",
+        ]);
+        if let Some(cpu) = asm_target_cpu() {
+            if cpu != "generic" {
+                rustc.arg("-C").arg(format!("target-cpu={cpu}"));
+            }
+        }
+        let output = rustc
             .arg(&gen_rs)
             .arg("-o")
             .arg(&gen_s)
@@ -1870,6 +1954,14 @@ fn is_test_fn(lines: &[&str], start: usize) -> bool {
 /// (1-based, bornes incluses). Indispensable pour enchaîner les conversions :
 /// les numéros du manifeste deviennent périmés dès qu'un fichier est réécrit.
 fn locate_function(src: &str, name: &str) -> Option<(usize, usize)> {
+    let (start, end, _) = locate_function_full(src, name)?;
+    Some((start, end))
+}
+
+/// Comme [`locate_function`], mais renvoie aussi l'offset (octet) **juste après**
+/// l'accolade fermante : c'est là qu'on insère un shim pour rester dans le même
+/// module (et donc garder `use`, types et helpers en portée).
+fn locate_function_full(src: &str, name: &str) -> Option<(usize, usize, usize)> {
     let needle = format!("fn {name}");
     let bytes = src.as_bytes();
     let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
@@ -1902,7 +1994,7 @@ fn locate_function(src: &str, name: &str) -> Option<(usize, usize)> {
             // Numéro de ligne (1-based) = nombre de sauts de ligne avant l'index.
             let start_line = src[..abs].matches('\n').count() + 1;
             let end_line = src[..=end].matches('\n').count() + 1;
-            return Some((start_line, end_line));
+            return Some((start_line, end_line, end + 1));
         }
         from = abs + needle.len();
     }
@@ -2032,6 +2124,15 @@ fn build_crate_asm(crate_root: &Path) -> Result<()> {
             "-C",
             "debuginfo=0",
         ]);
+        // Jeu d'instructions (option `[asm] target_cpu`).
+        let cpu_flag;
+        if let Some(cpu) = asm_target_cpu() {
+            if cpu != "generic" {
+                cpu_flag = format!("target-cpu={cpu}");
+                args.push("-C");
+                args.push(&cpu_flag);
+            }
+        }
         let out = std::process::Command::new("cargo")
             .args(&args)
             .current_dir(crate_root)
@@ -2121,6 +2222,8 @@ struct BatchItem {
     file: PathBuf,
     sig: FnSig,
     shim: String,
+    /// Offset d'insertion du shim (juste après la fonction, même module).
+    insert: usize,
 }
 
 /// Injecte les shims, compile, puis restaure **toujours** les fichiers.
@@ -2137,8 +2240,14 @@ fn try_batch_build(
     }
     for file in &files {
         let mut text = originals.get(file).cloned().unwrap_or_default();
-        for it in items.iter().filter(|i| &i.file == file) {
-            text.push_str(&it.shim);
+        // Insertion de la fin vers le début : les offsets restent valides, et le
+        // shim se trouve dans le **même module** que la fonction (use/types en
+        // portée), pas à la fin du fichier.
+        let mut mine: Vec<&&BatchItem> = items.iter().filter(|i| &i.file == file).collect();
+        mine.sort_by_key(|i| std::cmp::Reverse(i.insert));
+        for it in mine {
+            let at = it.insert.min(text.len());
+            text.insert_str(at, &it.shim);
         }
         std::fs::write(file, text)?;
     }
@@ -2222,6 +2331,8 @@ pub fn export_all(project: &Path, report_dir: &Path) -> Result<BatchOutcome> {
     let asm_dir = report_dir.join("asm");
     std::fs::create_dir_all(&asm_dir)?;
     let total = manifest.candidates.len();
+    // Jeu d'instructions demandé par le profil du projet.
+    set_asm_target_cpu(ProjectProfile::load_or_default(project).asm.target_cpu);
 
     // Regroupement par crate.
     let mut groups: BTreeMap<PathBuf, Vec<BatchItem>> = BTreeMap::new();
@@ -2249,7 +2360,7 @@ pub fn export_all(project: &Path, report_dir: &Path) -> Result<BatchOutcome> {
             );
             continue;
         }
-        let Some((start, end)) = locate_function(&src, &base) else {
+        let Some((start, end, insert)) = locate_function_full(&src, &base) else {
             info.insert(cand.id.clone(), AutonomyInfo::no("fonction introuvable"));
             continue;
         };
@@ -2295,6 +2406,7 @@ pub fn export_all(project: &Path, report_dir: &Path) -> Result<BatchOutcome> {
             file: src_path,
             sig,
             shim,
+            insert,
         });
     }
 
@@ -2312,13 +2424,6 @@ pub fn export_all(project: &Path, report_dir: &Path) -> Result<BatchOutcome> {
 
     let mut processed = 0usize;
     for (root, items) in groups {
-        let mut files: Vec<PathBuf> = Vec::new();
-        for it in &items {
-            if !files.contains(&it.file) {
-                files.push(it.file.clone());
-            }
-        }
-
         // 1) Compilation groupée : tous les shims du crate, puis extraction
         //    immédiate (les .s ne survivent pas aux builds suivants).
         let all: Vec<&BatchItem> = items.iter().collect();
@@ -2329,22 +2434,36 @@ pub fn export_all(project: &Path, report_dir: &Path) -> Result<BatchOutcome> {
             continue;
         }
 
-        // 2) Repli fichier par fichier, extraction après chaque build réussi.
-        for file in &files {
-            let sub: Vec<&BatchItem> = items.iter().filter(|i| &i.file == file).collect();
-            if try_batch_build(&root, &sub, &originals).is_ok() {
-                batch_extract(
-                    &root, &sub, &asm_dir, &arch, &mut info, &mut processed, total,
-                );
-            } else {
-                for it in sub {
-                    processed += 1;
-                    info.insert(
-                        it.id.clone(),
-                        AutonomyInfo::no("compilation en échec (contexte de classe ?)"),
-                    );
-                }
+        // 2) Repli par bissection : on isole les quelques shims fautifs en
+        //    O(k log n) builds, puis on extrait tout le lot sain d'un coup.
+        let mut good: Vec<&BatchItem> = Vec::new();
+        let mut bad: Vec<String> = Vec::new();
+        let mut stack: Vec<Vec<&BatchItem>> = vec![all.clone()];
+        while let Some(set) = stack.pop() {
+            if set.is_empty() {
+                continue;
             }
+            if try_batch_build(&root, &set, &originals).is_ok() {
+                good.extend(set);
+                continue;
+            }
+            if set.len() == 1 {
+                bad.push(set[0].id.clone());
+                continue;
+            }
+            let mid = set.len() / 2;
+            let (a, b) = set.split_at(mid);
+            stack.push(a.to_vec());
+            stack.push(b.to_vec());
+        }
+        if !good.is_empty() {
+            batch_extract(
+                &root, &good, &asm_dir, &arch, &mut info, &mut processed, total,
+            );
+        }
+        for id in bad {
+            processed += 1;
+            info.insert(id, AutonomyInfo::no("compilation en échec (shim seul)"));
         }
     }
 
@@ -2385,6 +2504,8 @@ fn generate_inner(
     let manifest_path = report_dir.join("manifest.json");
     let manifest: Manifest = serde_json::from_str(&std::fs::read_to_string(&manifest_path)?)
         .with_context(|| format!("lecture de {}", manifest_path.display()))?;
+    // Jeu d'instructions demandé par le profil du projet.
+    set_asm_target_cpu(ProjectProfile::load_or_default(project).asm.target_cpu);
 
     let candidate = manifest
         .candidates

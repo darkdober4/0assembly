@@ -188,6 +188,11 @@ runs = 30
 # [bench]
 # command = "cargo bench"
 
+# Génération assembleur : "generic" (portable, défaut) ou "native" (AVX2/FMA,
+# avec détection à l'exécution + repli portable).
+# [asm]
+# target_cpu = "generic"
+
 # [profile]
 # linux = "perf record -g -- cargo bench"
 # macos = "xcrun xctrace record --template 'Time Profile' --launch -- cargo bench"

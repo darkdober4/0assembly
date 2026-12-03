@@ -170,6 +170,13 @@ test  = ["cargo test"]        # le comportement reste le même ?
 
 # [bench]
 # command = "cargo bench"
+
+# Jeu d'instructions pour l'assembleur généré.
+#   generic : portable partout (défaut)
+#   native  : AVX2/FMA de la machine — gain réel sur les boucles de calcul,
+#             protégé par une détection à l'exécution et un repli portable.
+[asm]
+target_cpu = "generic"
 ```
 
 ---
