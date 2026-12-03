@@ -325,27 +325,76 @@ fn call_targets(body: &str) -> Vec<String> {
     out
 }
 
+/// Budgets de la fermeture d'appels : au-delà, on considère la fonction comme
+/// non autonome (sinon on aspire tout le crate, exponentiellement).
+const MAX_CLOSURE_SYMBOLS: usize = 300;
+const MAX_CLOSURE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Index (colonne 0, terminé par `:`) des symboles définis dans les unités `.s`.
+/// Une seule passe de lecture, puis des recherches O(1) : indispensable, sinon
+/// chaque symbole rescannait des dizaines de mégaoctets.
+struct AsmIndex<'a> {
+    texts: &'a [&'a str],
+    map: std::collections::HashMap<String, usize>,
+}
+
+impl<'a> AsmIndex<'a> {
+    fn new(texts: &'a [&'a str]) -> Self {
+        let mut map = std::collections::HashMap::new();
+        for (i, t) in texts.iter().enumerate() {
+            for line in t.lines() {
+                if line.is_empty() || line.starts_with(|c: char| c.is_whitespace()) {
+                    continue;
+                }
+                if let Some(name) = line.strip_suffix(':') {
+                    if !name.contains(' ') {
+                        map.entry(name.to_string()).or_insert(i);
+                    }
+                }
+            }
+        }
+        AsmIndex { texts, map }
+    }
+
+    /// Texte contenant la définition du symbole.
+    fn find(&self, symbol: &str) -> Option<&'a str> {
+        self.map.get(symbol).map(|&i| self.texts[i])
+    }
+}
+
 /// Assemble le corps et, transitivement, les définitions des symboles appelés
-/// qui existent dans le **même** fichier `.s` (monomorphisations, drop glue,
-/// closures…). Renvoie le code réuni et la liste des appels restés externes.
-fn gather_local_closure(asm_text: &str, body: &str) -> (String, Vec<String>) {
+/// qui existent dans **n'importe quelle** unité `.s` du crate
+/// (monomorphisations, drop glue, closures…). Renvoie le code réuni et la liste
+/// des appels restés externes.
+fn gather_local_closure(index: &AsmIndex, body: &str) -> (String, Vec<String>, bool) {
     use std::collections::HashSet;
     let mut code = String::from(body);
     let mut seen: HashSet<String> = HashSet::new();
     let mut queue: Vec<String> = call_targets(body);
+    let mut truncated = false;
     while let Some(sym) = queue.pop() {
         if !seen.insert(sym.clone()) {
             continue;
         }
-        if let Some(b) = extract_symbol_from_asm(asm_text, &sym) {
-            for t in call_targets(&b) {
-                if !seen.contains(&t) {
-                    queue.push(t);
-                }
-            }
-            code.push('\n');
-            code.push_str(&b);
+        // Budget : au-delà, la fonction dépend d'une chaîne d'appels trop
+        // grande pour être transplantée (on ne peut pas aspirer tout le crate).
+        if seen.len() > MAX_CLOSURE_SYMBOLS || code.len() > MAX_CLOSURE_BYTES {
+            truncated = true;
+            break;
         }
+        let Some(asm_text) = index.find(&sym) else {
+            continue;
+        };
+        let Some(b) = extract_symbol_from_asm(asm_text, &sym) else {
+            continue;
+        };
+        for t in call_targets(&b) {
+            if !seen.contains(&t) {
+                queue.push(t);
+            }
+        }
+        code.push('\n');
+        code.push_str(&b);
     }
     // Symboles définis dans le code réuni.
     let mut defined: HashSet<String> = HashSet::new();
@@ -356,11 +405,14 @@ fn gather_local_closure(asm_text: &str, body: &str) -> (String, Vec<String>) {
             }
         }
     }
-    let external: Vec<String> = call_targets(&code)
+    let mut external: Vec<String> = call_targets(&code)
         .into_iter()
         .filter(|c| !defined.contains(c))
         .collect();
-    (code, external)
+    if truncated {
+        external.push("(chaîne d'appels trop grande)".to_string());
+    }
+    (code, external, truncated)
 }
 
 /// Appels externes autorisés (bibliothèque C / runtime) : résolus à l'édition
@@ -472,9 +524,10 @@ fn extract_label_block(asm: &str, label: &str) -> Option<String> {
     Some(out)
 }
 
-/// Extrait, depuis un asm complet, les définitions des labels `.L…` référencés
-/// par `body` mais définis ailleurs (pool de constantes), de façon transitive.
-fn extract_referenced_data(asm: &str, body: &str) -> String {
+/// Extrait, depuis l'ensemble des unités `.s` d'un crate, les définitions des
+/// labels `.L…` référencés par `body` mais définis ailleurs (pool de
+/// constantes), de façon transitive.
+fn extract_referenced_data(index: &AsmIndex, body: &str) -> String {
     use std::collections::HashSet;
     let defined: HashSet<String> = defined_labels(body).into_iter().collect();
     let mut wanted: Vec<String> = referenced_labels(body)
@@ -490,7 +543,8 @@ fn extract_referenced_data(asm: &str, body: &str) -> String {
         if !seen.insert(label.clone()) {
             continue;
         }
-        if let Some(block) = extract_label_block(asm, &label) {
+        let block = index.find(&label).and_then(|t| extract_label_block(t, &label));
+        if let Some(block) = block {
             for r in referenced_labels(&block) {
                 if !defined.contains(&r) && !wanted.contains(&r) {
                     wanted.push(r);
@@ -1524,17 +1578,27 @@ fn build_and_extract_once(
     }
 
     let target_dir = cargo_target_dir(crate_root).unwrap_or_else(|| crate_root.join("target"));
-    let asm_file = find_asm_with_symbol(&target_dir, symbol).ok_or_else(|| {
+    // Toutes les unités `.s` du crate : les monomorphisations et le pool de
+    // constantes peuvent vivre dans une autre unité que celle du symbole.
+    let mut files = Vec::new();
+    collect_asm_files(&target_dir, &mut files, 0);
+    let mut texts: Vec<String> = Vec::new();
+    for f in files {
+        if let Ok(t) = std::fs::read_to_string(&f) {
+            texts.push(t);
+        }
+    }
+    let all: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
+    let index = AsmIndex::new(&all);
+    let asm_text = index.find(symbol).ok_or_else(|| {
         anyhow!(
             "symbole {symbol} introuvable dans l'asm du crate (recherché sous {})",
             target_dir.display()
         )
     })?;
-    let asm_text = std::fs::read_to_string(&asm_file)
-        .with_context(|| format!("lecture de {}", asm_file.display()))?;
-    let body = extract_symbol_from_asm(&asm_text, symbol)
+    let body = extract_symbol_from_asm(asm_text, symbol)
         .ok_or_else(|| anyhow!("corps assembleur introuvable pour {symbol}"))?;
-    finalize_asm(&asm_text, &body, fn_name, strict)
+    finalize_asm(&index, &body, fn_name, strict)
 }
 
 /// Tronque un symbole manglé pour un message d'erreur lisible.
@@ -1551,17 +1615,23 @@ fn short_sym(s: &str) -> String {
 /// d'autonomie, extraction des données. Renvoie `(code, données)` ou une
 /// erreur claire si la fonction n'est pas convertible de façon autonome.
 fn finalize_asm(
-    asm_text: &str,
+    index: &AsmIndex,
     body0: &str,
     fn_name: &str,
     strict: bool,
 ) -> Result<(String, String, Vec<String>)> {
-    let (code, external) = gather_local_closure(asm_text, body0);
+    let (code, external, truncated) = gather_local_closure(index, body0);
     let blocking: Vec<String> = external
         .into_iter()
         .filter(|s| !is_allowed_external(s))
         .collect();
     if strict {
+        if truncated {
+            bail!(
+                "{fn_name} non convertible en source : chaîne d'appels trop grande \
+                 (>{MAX_CLOSURE_SYMBOLS} symboles ou >2 Mo). Utilise l'export non destructif."
+            );
+        }
         if !blocking.is_empty() {
             let sample = blocking
                 .iter()
@@ -1583,7 +1653,7 @@ fn finalize_asm(
             );
         }
     }
-    let data = extract_referenced_data(asm_text, &code);
+    let data = extract_referenced_data(index, &code);
     Ok((code, data, blocking))
 }
 
@@ -1604,6 +1674,7 @@ fn cargo_target_dir(crate_root: &Path) -> Option<PathBuf> {
 }
 
 /// Cherche, sous le répertoire `target`, le fichier `.s` contenant le symbole.
+#[allow(dead_code)]
 ///
 /// Selon le projet et la configuration, rustc peut écrire l'asm dans
 /// `target/<profil>/deps/`, `target/<profil>/`, ou même dans
@@ -1872,7 +1943,10 @@ fn gen_entry(
     if let Some(asm_text) = compiled_asm {
         let body0 = extract_function_asm(&asm_text, &symbol)
             .ok_or_else(|| anyhow!("corps assembleur introuvable pour {symbol}"))?;
-        let (body, data, external) = finalize_asm(&asm_text, &body0, &candidate.fn_name, strict)?;
+        let texts = [asm_text.as_str()];
+        let index = AsmIndex::new(&texts);
+        let (body, data, external) =
+            finalize_asm(&index, &body0, &candidate.fn_name, strict)?;
         let calls = collect_calls(&body0);
         let entry = GenFn {
             fn_name: base_name.clone(),
@@ -2174,7 +2248,7 @@ fn build_crate_asm(crate_root: &Path) -> Result<()> {
             Ok(o) if o.status.success() => return Ok(()),
             Ok(o) => {
                 let e = String::from_utf8_lossy(&o.stderr);
-                let tail: Vec<&str> = e.lines().rev().take(8).collect();
+                let tail: Vec<&str> = e.lines().rev().take(40).collect();
                 let tail = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
                 last = Some(anyhow!("cargo {} :\n{}", target.join(" "), tail));
             }
@@ -2320,6 +2394,8 @@ fn batch_extract(
             }
         }
     }
+    let all: Vec<&str> = asm_texts.iter().map(|s| s.as_str()).collect();
+    let index = AsmIndex::new(&all);
     for it in items {
         *processed += 1;
         send_progress(
@@ -2327,21 +2403,17 @@ fn batch_extract(
             &format!("[{processed}/{total}] {}", it.name),
         );
         let symbol = batch_symbol(&it.id);
-        let needle = format!("\n{symbol}:");
-        let asm_text = asm_texts
-            .iter()
-            .find(|t| t.contains(&needle) || t.starts_with(&format!("{symbol}:")));
-        let entry = match asm_text {
+        let entry = match index.find(&symbol) {
             None => AutonomyInfo::no("symbole absent de l'asm"),
             Some(asm_text) => match extract_symbol_from_asm(asm_text, &symbol) {
                 None => AutonomyInfo::no("corps asm introuvable"),
                 Some(body0) => {
-                    let (code, external) = gather_local_closure(asm_text, &body0);
+                    let (code, external, _truncated) = gather_local_closure(&index, &body0);
                     let external: Vec<String> = external
                         .into_iter()
                         .filter(|s| !is_allowed_external(s))
                         .collect();
-                    let data = extract_referenced_data(asm_text, &code);
+                    let data = extract_referenced_data(&index, &code);
                     match write_one(asm_dir, &it.name, arch, &it.sig, code, data, external, full) {
                         Ok(i) => i,
                         Err(e) => AutonomyInfo::no(format!("écriture : {e}")),
@@ -2505,7 +2577,20 @@ pub fn export_all(project: &Path, report_dir: &Path) -> Result<BatchOutcome> {
         // 1) Compilation groupée : tous les shims du crate, puis extraction
         //    immédiate (les .s ne survivent pas aux builds suivants).
         let all: Vec<&BatchItem> = items.iter().collect();
-        if try_batch_build(&root, &all, &originals).is_ok() {
+        let grouped = try_batch_build(&root, &all, &originals);
+        if let Err(e) = &grouped {
+            // Diagnostic : consigner l'échec du build groupé.
+            let _ = std::fs::write(asm_dir.join("grouped-error.log"), format!("{e:#}"));
+            if std::env::var_os("0ASS_BATCH_STOP").is_some() {
+                persist_autonomy(report_dir, &info);
+                return Ok(BatchOutcome {
+                    total,
+                    autonomous: 0,
+                    message: format!("arrêt diagnostic : {e:#}"),
+                });
+            }
+        }
+        if grouped.is_ok() {
             batch_extract(
                 &root,
                 &all,
