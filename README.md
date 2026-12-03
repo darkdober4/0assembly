@@ -177,7 +177,13 @@ test  = ["cargo test"]        # le comportement reste le même ?
 #             protégé par une détection à l'exécution et un repli portable.
 [asm]
 target_cpu = "generic"
+full_export = false   # true = remplacement écrit aussi pour les non autonomes
 ```
+
+L'export en lot écrit `autonomy.json` **au fur et à mesure** : une interruption ne
+perd pas le travail déjà fait. Par défaut, le remplacement Rust n'est écrit que
+pour les fonctions **autonomes** (les autres fichiers peuvent être volumineux et
+ne se lieraient pas).
 
 ---
 

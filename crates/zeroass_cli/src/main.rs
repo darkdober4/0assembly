@@ -192,6 +192,7 @@ runs = 30
 # avec détection à l'exécution + repli portable).
 # [asm]
 # target_cpu = "generic"
+# full_export = false   # true = écrire aussi le remplacement des fonctions non autonomes
 
 # [profile]
 # linux = "perf record -g -- cargo bench"

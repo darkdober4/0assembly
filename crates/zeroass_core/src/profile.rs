@@ -34,6 +34,11 @@ pub struct AsmInfo {
     /// protégé par une détection à l'exécution + repli portable).
     #[serde(default)]
     pub target_cpu: Option<String>,
+    /// Export complet : écrire le remplacement Rust prêt à coller même pour les
+    /// fonctions non autonomes (fichiers volumineux). `false` (défaut) =
+    /// artefacts lourds réservés aux fonctions autonomes.
+    #[serde(default)]
+    pub full_export: bool,
 }
 
 /// Commandes de vérification exécutées avant et après chaque réécriture.

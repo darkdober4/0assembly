@@ -2165,6 +2165,7 @@ fn write_one(
     body: String,
     data: String,
     external: Vec<String>,
+    full: bool,
 ) -> Result<AutonomyInfo> {
     let symbol = format!("{base}_0ass_asm");
     let entry = GenFn {
@@ -2184,10 +2185,15 @@ fn write_one(
         format!("{}\n{}", body, data)
     };
     std::fs::write(asm_dir.join(format!("{stem}.s")), asm_text)?;
-    std::fs::write(
-        asm_dir.join(format!("{stem}_replacement.rs")),
-        build_replacement(&entry, arch),
-    )?;
+    // Le remplacement Rust n'est utile que s'il peut se lier : on ne l'écrit
+    // pour les fonctions non autonomes qu'en mode « export complet ».
+    let write_replacement = full || external.is_empty();
+    if write_replacement {
+        std::fs::write(
+            asm_dir.join(format!("{stem}_replacement.rs")),
+            build_replacement(&entry, arch),
+        )?;
+    }
     let mut notes = format!(
         "Fonction          : {}\nArchitecture      : {}\n",
         base, arch
@@ -2266,7 +2272,9 @@ fn batch_extract(
     root: &Path,
     items: &[&BatchItem],
     asm_dir: &Path,
+    report_dir: &Path,
     arch: &str,
+    full: bool,
     info: &mut std::collections::BTreeMap<String, AutonomyInfo>,
     processed: &mut usize,
     total: usize,
@@ -2290,31 +2298,37 @@ fn batch_extract(
         );
         let symbol = batch_symbol(&it.id);
         let needle = format!("\n{symbol}:");
-        let Some(asm_text) = asm_texts
+        let asm_text = asm_texts
             .iter()
-            .find(|t| t.contains(&needle) || t.starts_with(&format!("{symbol}:")))
-        else {
-            info.insert(it.id.clone(), AutonomyInfo::no("symbole absent de l'asm"));
-            continue;
+            .find(|t| t.contains(&needle) || t.starts_with(&format!("{symbol}:")));
+        let entry = match asm_text {
+            None => AutonomyInfo::no("symbole absent de l'asm"),
+            Some(asm_text) => match extract_symbol_from_asm(asm_text, &symbol) {
+                None => AutonomyInfo::no("corps asm introuvable"),
+                Some(body0) => {
+                    let (code, external) = gather_local_closure(asm_text, &body0);
+                    let external: Vec<String> = external
+                        .into_iter()
+                        .filter(|s| !is_allowed_external(s))
+                        .collect();
+                    let data = extract_referenced_data(asm_text, &code);
+                    match write_one(asm_dir, &it.name, arch, &it.sig, code, data, external, full) {
+                        Ok(i) => i,
+                        Err(e) => AutonomyInfo::no(format!("écriture : {e}")),
+                    }
+                }
+            },
         };
-        let Some(body0) = extract_symbol_from_asm(asm_text, &symbol) else {
-            info.insert(it.id.clone(), AutonomyInfo::no("corps asm introuvable"));
-            continue;
-        };
-        let (code, external) = gather_local_closure(asm_text, &body0);
-        let external: Vec<String> = external
-            .into_iter()
-            .filter(|s| !is_allowed_external(s))
-            .collect();
-        let data = extract_referenced_data(asm_text, &code);
-        match write_one(asm_dir, &it.name, arch, &it.sig, code, data, external) {
-            Ok(i) => {
-                info.insert(it.id.clone(), i);
-            }
-            Err(e) => {
-                info.insert(it.id.clone(), AutonomyInfo::no(format!("écriture : {e}")));
-            }
-        }
+        info.insert(it.id.clone(), entry);
+        // Persistance incrémentale : une interruption ne perd plus le travail.
+        persist_autonomy(report_dir, info);
+    }
+}
+
+/// Écrit `autonomy.json` (best effort, ne bloque pas l'export).
+fn persist_autonomy(report_dir: &Path, info: &std::collections::BTreeMap<String, AutonomyInfo>) {
+    if let Ok(text) = serde_json::to_string_pretty(info) {
+        let _ = std::fs::write(report_dir.join("autonomy.json"), text);
     }
 }
 
@@ -2332,7 +2346,9 @@ pub fn export_all(project: &Path, report_dir: &Path) -> Result<BatchOutcome> {
     std::fs::create_dir_all(&asm_dir)?;
     let total = manifest.candidates.len();
     // Jeu d'instructions demandé par le profil du projet.
-    set_asm_target_cpu(ProjectProfile::load_or_default(project).asm.target_cpu);
+    let profile = ProjectProfile::load_or_default(project);
+    set_asm_target_cpu(profile.asm.target_cpu.clone());
+    let full_export = profile.asm.full_export;
 
     // Regroupement par crate.
     let mut groups: BTreeMap<PathBuf, Vec<BatchItem>> = BTreeMap::new();
@@ -2429,7 +2445,15 @@ pub fn export_all(project: &Path, report_dir: &Path) -> Result<BatchOutcome> {
         let all: Vec<&BatchItem> = items.iter().collect();
         if try_batch_build(&root, &all, &originals).is_ok() {
             batch_extract(
-                &root, &all, &asm_dir, &arch, &mut info, &mut processed, total,
+                &root,
+                &all,
+                &asm_dir,
+                report_dir,
+                &arch,
+                full_export,
+                &mut info,
+                &mut processed,
+                total,
             );
             continue;
         }
@@ -2458,7 +2482,15 @@ pub fn export_all(project: &Path, report_dir: &Path) -> Result<BatchOutcome> {
         }
         if !good.is_empty() {
             batch_extract(
-                &root, &good, &asm_dir, &arch, &mut info, &mut processed, total,
+                &root,
+                &good,
+                &asm_dir,
+                report_dir,
+                &arch,
+                full_export,
+                &mut info,
+                &mut processed,
+                total,
             );
         }
         for id in bad {
@@ -2469,10 +2501,7 @@ pub fn export_all(project: &Path, report_dir: &Path) -> Result<BatchOutcome> {
 
     // 4) Consignation.
     let autonomous = info.values().filter(|i| i.autonomous).count();
-    std::fs::write(
-        report_dir.join("autonomy.json"),
-        serde_json::to_string_pretty(&info).unwrap_or_else(|_| "{}".into()),
-    )?;
+    persist_autonomy(report_dir, &info);
     let message = format!(
         "export en lot : {} autonome(s) / {} candidat(s) — artefacts dans {}",
         autonomous,
