@@ -1344,26 +1344,56 @@ fn resolve_source_path(project: &Path, manifest_root: &str, file_rel: &str) -> O
     None
 }
 
-/// Marqueur d'identification du shim temporaire d'extraction.
-const SHIM_MARKER: &str = "// 0ass (temporaire) : shim d'extraction asm";
+/// Marqueurs d'identification des shims temporaires d'extraction.
+///
+/// Construits à l'exécution (concaténation de morceaux) : la chaîne complète
+/// n'apparaît **jamais** dans le code source de 0ass lui-même. Sans cela,
+/// exporter 0ass avec 0ass tronquerait ses propres fichiers (le marqueur
+/// serait pris pour un shim).
+fn shim_markers() -> [String; 2] {
+    [
+        format!("// 0ass ({}) : shim d'extraction asm", "temporaire"),
+        format!("// 0ass ({}) : shim temporaire d'extraction.", "lot"),
+    ]
+}
 
-/// Retire un shim d'extraction éventuellement présent dans une source
-/// (idempotent : sans shim, la source est renvoyée inchangée). On retire les
-/// deux sauts de ligne insérés avant le shim, sans toucher au reste : les fins
-/// de ligne (CRLF/LF) du fichier d'origine sont préservées à l'octet près.
+/// Vrai si `src[pos..]` commence, **en début de ligne**, par un marqueur de shim.
+/// Un marqueur à l'intérieur d'une chaîne ou d'un commentaire indenté est ignoré.
+fn shim_starts_at(src: &str, pos: usize, marker: &str) -> bool {
+    let bytes = src.as_bytes();
+    let at_line_start = pos == 0 || bytes.get(pos - 1) == Some(&b'\n');
+    at_line_start && src[pos..].starts_with(marker)
+}
+
+/// Retire un shim d'extraction éventuellement présent (idempotent : sans shim,
+/// la source est renvoyée inchangée). Seuls les marqueurs en début de ligne
+/// comptent, et l'on retire les deux sauts de ligne insérés avant le shim :
+/// les fins de ligne (CRLF/LF) du fichier d'origine restent à l'octet près.
 fn strip_shim(src: &str) -> String {
-    match src.find(SHIM_MARKER) {
+    let mut cut: Option<usize> = None;
+    for marker in shim_markers() {
+        let mut from = 0usize;
+        while let Some(rel) = src[from..].find(&marker) {
+            let abs = from + rel;
+            if shim_starts_at(src, abs, &marker) {
+                cut = Some(cut.map_or(abs, |c| c.min(abs)));
+                break;
+            }
+            from = abs + marker.len();
+        }
+    }
+    match cut {
         Some(pos) => {
             let bytes = src.as_bytes();
-            let mut cut = pos;
+            let mut c = pos;
             for _ in 0..2 {
-                if cut > 0 && bytes[cut - 1] == b'\n' {
-                    cut -= 1;
+                if c > 0 && bytes[c - 1] == b'\n' {
+                    c -= 1;
                 } else {
                     break;
                 }
             }
-            src[..cut].to_string()
+            src[..c].to_string()
         }
         None => src.to_string(),
     }
@@ -2325,6 +2355,37 @@ fn batch_extract(
     }
 }
 
+/// Première(s) ligne(s) utile(s) d'une erreur de compilation, pour la note.
+fn short_error(e: &anyhow::Error) -> String {
+    let text = format!("{e:#}");
+    let mut picked: Vec<&str> = text
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| {
+            !l.is_empty()
+                && (l.starts_with("error")
+                    || l.contains("-->")
+                    || l.starts_with("cannot")
+                    || l.starts_with("expected")
+                    || l.starts_with("unresolved")
+                    || l.starts_with("mismatched")
+                    || l.starts_with("no method"))
+        })
+        .take(3)
+        .collect();
+    if picked.is_empty() {
+        picked = text.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).take(2).collect();
+    }
+    let joined = picked.join(" | ");
+    let joined = joined.replace('\n', " ");
+    if joined.chars().count() > 220 {
+        let trunc: String = joined.chars().take(220).collect();
+        format!("{trunc}…")
+    } else {
+        joined
+    }
+}
+
 /// Écrit `autonomy.json` (best effort, ne bloque pas l'export).
 fn persist_autonomy(report_dir: &Path, info: &std::collections::BTreeMap<String, AutonomyInfo>) {
     if let Ok(text) = serde_json::to_string_pretty(info) {
@@ -2439,6 +2500,7 @@ pub fn export_all(project: &Path, report_dir: &Path) -> Result<BatchOutcome> {
     }
 
     let mut processed = 0usize;
+    let mut error_log = String::new();
     for (root, items) in groups {
         // 1) Compilation groupée : tous les shims du crate, puis extraction
         //    immédiate (les .s ne survivent pas aux builds suivants).
@@ -2460,25 +2522,27 @@ pub fn export_all(project: &Path, report_dir: &Path) -> Result<BatchOutcome> {
 
         // 2) Repli par bissection : on isole les quelques shims fautifs en
         //    O(k log n) builds, puis on extrait tout le lot sain d'un coup.
+        //    Pour un shim seul, on conserve l'erreur de rustc (diagnostic).
         let mut good: Vec<&BatchItem> = Vec::new();
-        let mut bad: Vec<String> = Vec::new();
+        let mut bad: Vec<(String, String)> = Vec::new();
         let mut stack: Vec<Vec<&BatchItem>> = vec![all.clone()];
         while let Some(set) = stack.pop() {
             if set.is_empty() {
                 continue;
             }
-            if try_batch_build(&root, &set, &originals).is_ok() {
-                good.extend(set);
-                continue;
+            match try_batch_build(&root, &set, &originals) {
+                Ok(()) => good.extend(set),
+                Err(e) => {
+                    if set.len() == 1 {
+                        bad.push((set[0].id.clone(), short_error(&e)));
+                    } else {
+                        let mid = set.len() / 2;
+                        let (a, b) = set.split_at(mid);
+                        stack.push(a.to_vec());
+                        stack.push(b.to_vec());
+                    }
+                }
             }
-            if set.len() == 1 {
-                bad.push(set[0].id.clone());
-                continue;
-            }
-            let mid = set.len() / 2;
-            let (a, b) = set.split_at(mid);
-            stack.push(a.to_vec());
-            stack.push(b.to_vec());
         }
         if !good.is_empty() {
             batch_extract(
@@ -2493,10 +2557,19 @@ pub fn export_all(project: &Path, report_dir: &Path) -> Result<BatchOutcome> {
                 total,
             );
         }
-        for id in bad {
+        for (id, reason) in bad {
             processed += 1;
-            info.insert(id, AutonomyInfo::no("compilation en échec (shim seul)"));
+            info.insert(
+                id.clone(),
+                AutonomyInfo::no(format!("compilation en échec : {reason}")),
+            );
+            error_log.push_str(&format!("{id}\t{reason}\n"));
         }
+    }
+
+    // Journal des erreurs de compilation des shims (diagnostic).
+    if !error_log.is_empty() {
+        let _ = std::fs::write(asm_dir.join("batch-errors.log"), &error_log);
     }
 
     // 4) Consignation.
@@ -2793,9 +2866,27 @@ mod tests {
     #[test]
     fn strip_shim_restores_bytes_exactly() {
         let original = "pub fn f() -> u32 {\r\n    1\r\n}\r\n";
-        let with_shim = format!("{original}\n\n{SHIM_MARKER} x\n#[no_mangle]\npub extern \"C\" fn f() {{}}\n");
+        let marker = &shim_markers()[0];
+        let with_shim = format!("{original}\n\n{marker} x\n#[no_mangle]\npub extern \"C\" fn f() {{}}\n");
         assert_eq!(strip_shim(&with_shim), original, "CRLF doit être préservé");
         assert_eq!(strip_shim(original), original, "sans shim, inchangé");
+    }
+
+    #[test]
+    fn strip_shim_ignores_marker_inside_source_string() {
+        // Régression : le marqueur apparaissant dans une chaîne ne doit JAMAIS
+        // tronquer le fichier (incident lors d'un export de 0ass par lui-même).
+        let marker = &shim_markers()[0];
+        let src = format!("const M: &str = \"{marker}\";\n\npub fn f() {{}}\n");
+        assert_eq!(strip_shim(&src), src);
+    }
+
+    #[test]
+    fn strip_shim_removes_batch_marker_too() {
+        let original = "pub fn f() {}\n";
+        let marker = &shim_markers()[1];
+        let with_shim = format!("{original}\n\n{marker}\n#[no_mangle]\npub extern \"C\" fn _0assx_A1() {{}}\n");
+        assert_eq!(strip_shim(&with_shim), original);
     }
 
     #[test]
