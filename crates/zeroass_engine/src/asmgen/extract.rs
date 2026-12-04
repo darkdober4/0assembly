@@ -188,8 +188,59 @@ pub fn is_allowed_external(sym: &str) -> bool {
     ALLOWED.contains(&sym)
 }
 
+// 0ass : repli portable (corps d'origine) pour les autres architectures.
+#[cfg(not(target_arch = "x86_64"))]
 pub fn is_label_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'.'
+}
+
+// 0ass : repli conservé, compilé ici mais jamais exécuté — il garde en vie
+// les symboles appelés par l'assembleur (dépendances, monomorphisations).
+#[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
+pub fn is_label_char_portable(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'.'
+}
+
+// 0ass : implémentation assembleur (x86_64), générée et mesurée.
+#[cfg(target_arch = "x86_64")]
+#[allow(improper_ctypes_definitions)]
+#[unsafe(naked)]
+extern "C" fn is_label_char_0ass_asm(b: u8) -> bool {
+    core::arch::naked_asm!(
+        "	leal	-48(%rcx), %eax",
+        "	xorl	%edx, %edx",
+        "	cmpb	$10, %al",
+        "	setb	%dl",
+        "	xorl	%eax, %eax",
+        "	cmpb	$91, %cl",
+        "	setb	%al",
+        "	cmpb	$65, %cl",
+        "	cmovael	%eax, %edx",
+        "	xorl	%r8d, %r8d",
+        "	cmpb	$123, %cl",
+        "	setb	%r8b",
+        "	cmpb	$97, %cl",
+        "	cmovbl	%edx, %r8d",
+        "	cmpb	$95, %cl",
+        "	sete	%dl",
+        "	cmpb	$46, %cl",
+        "	sete	%al",
+        "	orb	%dl, %al",
+        "	orb	%r8b, %al",
+        "	retq",
+        options(att_syntax),
+    );
+}
+
+// 0ass : wrapper — signature publique inchangée, le reste du programme compile.
+#[cfg(target_arch = "x86_64")]
+pub fn is_label_char(b: u8) -> bool {
+    if std::hint::black_box(false) {
+        is_label_char_portable(b)
+    } else {
+        is_label_char_0ass_asm(b)
+    }
 }
 
 /// Labels `.L…` référencés dans un texte asm (approximation lexicale).
