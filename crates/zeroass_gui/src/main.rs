@@ -25,6 +25,7 @@ enum Task {
     Export { id: String },
     Measure { id: String },
     ExportAll,
+    Pgo,
 }
 
 struct App {
@@ -185,6 +186,18 @@ impl App {
                 Task::Export { id } => {
                     run_asm_task(&project, report_dir.as_ref(), &id, true, &label)
                 }
+                Task::Pgo => match zeroass_engine::pgo::run_pgo(&project, report_dir.as_deref()) {
+                    Ok(o) => TaskResult {
+                        label: label.to_string(),
+                        message: o.message,
+                        manifest: None,
+                    },
+                    Err(e) => TaskResult {
+                        label: label.to_string(),
+                        message: format!("échec : {e}"),
+                        manifest: None,
+                    },
+                },
                 Task::ExportAll => match report_dir {
                     None => TaskResult {
                         label: label.to_string(),
@@ -350,6 +363,15 @@ impl eframe::App for App {
                         let id = self.manifest.candidates[idx].id.clone();
                         self.spawn(Task::Export { id }, "export");
                     }
+                }
+                if ui
+                    .add_enabled(!busy, egui::Button::new("PGO"))
+                    .on_hover_text(
+                        "Optimisation guidée par profil de tout le programme (build, charge [run], rebuild optimisé, mesure)",
+                    )
+                    .clicked()
+                {
+                    self.spawn(Task::Pgo, "pgo");
                 }
                 if ui
                     .add_enabled(!busy && self.report_dir.is_some(), egui::Button::new("Exporter tout"))

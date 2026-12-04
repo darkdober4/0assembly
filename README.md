@@ -181,6 +181,22 @@ full_export = false   # true = remplacement écrit aussi pour les non autonomes
 keep_fallback = false # true = garder le repli compilé (résout les appels externes)
 ```
 
+## PGO (optimisation guidée par profil)
+
+Le bouton **PGO** optimise **tout le programme** en un clic, sans modifier la
+source :
+
+1. build de référence + mesure ;
+2. build `-Cprofile-generate` ;
+3. exécution de la charge `[run]` (les exécutions produisent des `.profraw`) ;
+4. `llvm-profdata merge` ;
+5. rebuild `-Cprofile-use` ;
+6. mesure après (gain, bruit, MDE).
+
+Prérequis : une charge représentative dans `[run].command`, et une toolchain qui
+fournit `profiler_builtins` (MSVC sous Windows ; GNU ne le fournit pas).
+`llvm-profdata` vient avec `rustup component add llvm-tools-preview`.
+
 `keep_fallback = true` compile le repli portable **sur l'architecture cible**
 (jamais exécuté, via `black_box(false)`). Ses dépendances restent alors dans le
 binaire : les `call` de l'assembleur se résolvent à l'édition de liens. La

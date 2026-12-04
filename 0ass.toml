@@ -1,0 +1,27 @@
+# Profil 0ass — projet 0ass lui-même.
+#
+# La charge de travail `[run]` scanne ce dépôt (statique, sans banc) : c'est le
+# chemin le plus représentatif de l'usage courant de l'outil.
+
+[project]
+name = "0ass"
+kind = "rust"
+source_roots = ["crates"]
+
+[build]
+command = "cargo build --release"
+
+[run]
+# Un scan complet du projet, rapport écrit hors du dépôt.
+command = "target\\release\\0ass.exe scan --project . --no-bench --report %TEMP%\\0ass-pgo"
+warmup = 2
+runs = 10
+
+[verify]
+check = ["cargo check"]
+test = ["cargo test"]
+
+[asm]
+target_cpu = "generic"
+full_export = false
+keep_fallback = false
