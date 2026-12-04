@@ -534,6 +534,10 @@ fn extract_label_block(asm: &str, label: &str) -> Option<String> {
         out.push_str(&section);
         out.push('\n');
     }
+    // ALIGNEMENT OBLIGATOIRE : les constantes SIMD sont chargées par `movdqa`
+    // (16 octets). L'alignement émis par rustc précède le label, donc il n'est
+    // pas capturé par l'extraction : on le réémet ici.
+    out.push_str("\t.p2align\t4\n");
     out.push_str(&block);
     Some(out)
 }
