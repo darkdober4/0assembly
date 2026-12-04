@@ -422,25 +422,27 @@ fn body_end(masked: &str, def_offset: usize, style: BodyStyle, lines: &LineIndex
     match style {
         BodyStyle::Braces => {
             let bytes = masked.as_bytes();
-            let Some(open_rel) = masked[def_offset..].find('{') else {
+            let Some(open_rel) = memchr::memchr(b'{', &bytes[def_offset..]) else {
                 return masked.len();
             };
-            let mut depth = 0i32;
             let mut i = def_offset + open_rel;
-            while i < bytes.len() {
-                match bytes[i] {
-                    b'{' => depth += 1,
-                    b'}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            return i;
-                        }
+            let mut depth = 0i32;
+            loop {
+                // `memchr2` saute directement d'accolade en accolade (AVX2).
+                let Some(rel) = memchr::memchr2(b'{', b'}', &bytes[i..]) else {
+                    return masked.len();
+                };
+                let pos = i + rel;
+                if bytes[pos] == b'{' {
+                    depth += 1;
+                } else {
+                    depth -= 1;
+                    if depth == 0 {
+                        return pos;
                     }
-                    _ => {}
                 }
-                i += 1;
+                i = pos + 1;
             }
-            masked.len()
         }
         BodyStyle::Indent => {
             let def_line_start = lines.line_start(def_offset);
@@ -711,9 +713,6 @@ fn is_ident_byte(b: u8) -> bool {
 }
 
 /// Compte les opérations arithmétiques binaires (` + `, ` * `, ...) après `from`.
-// 0ass : repli portable (corps d'origine, inchangé) — utilisé si le chemin
-// assembleur n'est pas pris (autre architecture, build portable).
-#[cfg(not(target_arch = "x86_64"))]
 fn count_arith(body: &str, from: usize) -> usize {
     let mut count = 0usize;
     let bytes = body.as_bytes();
@@ -736,129 +735,6 @@ fn count_arith(body: &str, from: usize) -> usize {
     count
 }
 
-// 0ass : implémentation assembleur (x86_64), générée et mesurée.
-#[cfg(target_arch = "x86_64")]
-#[allow(improper_ctypes_definitions)]
-#[unsafe(naked)]
-extern "C" fn count_arith_0ass_asm(body: &str, from: usize) -> usize {
-    core::arch::naked_asm!(
-        "	pushq	%r15",
-        "	pushq	%r14",
-        "	pushq	%r12",
-        "	pushq	%rsi",
-        "	pushq	%rdi",
-        "	pushq	%rbp",
-        "	pushq	%rbx",
-        "	movq	8(%rcx), %r8",
-        "	testq	%r8, %r8",
-        "	je	_0ass_count_arith_0ass_asm_BB0_2",
-        "	movq	(%rcx), %r9",
-        "	leaq	(%r9,%r8), %r10",
-        "	leaq	1(%r9), %r11",
-        "	xorl	%eax, %eax",
-        "	movabsq	$189115999977472, %rsi",
-        "	movabsq	$4294981120, %rdi",
-        "	xorl	%r14d, %r14d",
-        "	jmp	_0ass_count_arith_0ass_asm_BB0_6",
-        "_0ass_count_arith_0ass_asm_BB0_2:",
-        "	xorl	%eax, %eax",
-        "_0ass_count_arith_0ass_asm_BB0_3:",
-        "	popq	%rbx",
-        "	popq	%rbp",
-        "	popq	%rdi",
-        "	popq	%rsi",
-        "	popq	%r12",
-        "	popq	%r14",
-        "	popq	%r15",
-        "	retq",
-        "_0ass_count_arith_0ass_asm_BB0_4:",
-        "	incq	%rax",
-        "_0ass_count_arith_0ass_asm_BB0_5:",
-        "	addq	%rbx, %r9",
-        "	incq	%r9",
-        "	cmpq	%r10, %r9",
-        "	je	_0ass_count_arith_0ass_asm_BB0_3",
-        "_0ass_count_arith_0ass_asm_BB0_6:",
-        "	movq	%r14, %rcx",
-        "	xorl	%ebx, %ebx",
-        "	jmp	_0ass_count_arith_0ass_asm_BB0_8",
-        "	.p2align	4",
-        "_0ass_count_arith_0ass_asm_BB0_7:",
-        "	leaq	(%r9,%rbx), %r14",
-        "	incq	%r14",
-        "	incq	%rbx",
-        "	cmpq	%r10, %r14",
-        "	je	_0ass_count_arith_0ass_asm_BB0_3",
-        "_0ass_count_arith_0ass_asm_BB0_8:",
-        "	leaq	(%rcx,%rbx), %r14",
-        "	cmpq	%rdx, %r14",
-        "	jbe	_0ass_count_arith_0ass_asm_BB0_7",
-        "	movzbl	(%r9,%rbx), %r14d",
-        "	cmpq	$47, %r14",
-        "	ja	_0ass_count_arith_0ass_asm_BB0_7",
-        "	btq	%r14, %rsi",
-        "	jae	_0ass_count_arith_0ass_asm_BB0_7",
-        "	leaq	(%rcx,%rbx), %r15",
-        "	decq	%r15",
-        "	leaq	(%rcx,%rbx), %r14",
-        "	incq	%r14",
-        "	cmpq	%r8, %r15",
-        "	jae	_0ass_count_arith_0ass_asm_BB0_5",
-        "	addq	%r11, %rcx",
-        "	movzbl	-2(%rbx,%rcx), %r15d",
-        "	xorl	%r12d, %r12d",
-        "	cmpq	$32, %r15",
-        "	ja	_0ass_count_arith_0ass_asm_BB0_19",
-        "	btq	%r15, %rdi",
-        "	jae	_0ass_count_arith_0ass_asm_BB0_19",
-        "	cmpq	%r8, %r14",
-        "	jae	_0ass_count_arith_0ass_asm_BB0_18",
-        "	movzbl	(%rcx,%rbx), %ecx",
-        "	cmpb	$32, %cl",
-        "	ja	_0ass_count_arith_0ass_asm_BB0_18",
-        "	movq	%rdi, %r12",
-        "	shrq	%cl, %r12",
-        "	jmp	_0ass_count_arith_0ass_asm_BB0_19",
-        "	.p2align	4",
-        "_0ass_count_arith_0ass_asm_BB0_18:",
-        "	xorl	%r12d, %r12d",
-        "_0ass_count_arith_0ass_asm_BB0_19:",
-        "	leal	-48(%r15), %ecx",
-        "	xorl	%ebp, %ebp",
-        "	cmpb	$10, %cl",
-        "	setb	%bpl",
-        "	xorl	%ecx, %ecx",
-        "	cmpb	$91, %r15b",
-        "	setb	%cl",
-        "	cmpb	$65, %r15b",
-        "	cmovael	%ecx, %ebp",
-        "	xorl	%ecx, %ecx",
-        "	cmpb	$123, %r15b",
-        "	setb	%cl",
-        "	cmpb	$97, %r15b",
-        "	cmovbl	%ebp, %ecx",
-        "	cmpb	$1, %cl",
-        "	jne	_0ass_count_arith_0ass_asm_BB0_21",
-        "	testb	$1, %r12b",
-        "	jne	_0ass_count_arith_0ass_asm_BB0_4",
-        "	jmp	_0ass_count_arith_0ass_asm_BB0_5",
-        "_0ass_count_arith_0ass_asm_BB0_21:",
-        "	cmpb	$95, %r15b",
-        "	sete	%cl",
-        "	testb	%cl, %r12b",
-        "	je	_0ass_count_arith_0ass_asm_BB0_5",
-        "	jmp	_0ass_count_arith_0ass_asm_BB0_4",
-        options(att_syntax),
-    );
-}
-
-// 0ass : wrapper — signature publique inchangée, le reste du programme compile.
-#[cfg(target_arch = "x86_64")]
-fn count_arith(body: &str, from: usize) -> usize {
-    count_arith_0ass_asm(body, from)
-}
-
-/// Compte les indexations de collection (`a[i]`) dans un corps, après `from`.
 fn count_indexing(body: &str, from: usize) -> usize {
     let bytes = body.as_bytes();
     let mut count = 0usize;
