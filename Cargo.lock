@@ -4336,7 +4336,7 @@ dependencies = [
 
 [[package]]
 name = "zeroass_cli"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -4346,7 +4346,7 @@ dependencies = [
 
 [[package]]
 name = "zeroass_core"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "regex",
  "serde",
@@ -4356,7 +4356,7 @@ dependencies = [
 
 [[package]]
 name = "zeroass_engine"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "anyhow",
  "serde",
@@ -4366,7 +4366,7 @@ dependencies = [
 
 [[package]]
 name = "zeroass_gui"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "anyhow",
  "eframe",
