@@ -350,6 +350,24 @@ wrapper `black_box`. Une conversion ne doit être gardée que si `measure`
 montre un gain réel. Les cibles rentables sont les **boucles vectorisables**
 compilées avec `target_cpu=native`/AVX2, pas les petits helpers.
 
+### Pré-calcul de l'index de lignes
+
+`find_functions`, `scan_source` et `body_end` recalculaient
+`masked[..offset].lines().count()` / `rfind('\n')` **pour chaque fonction** :
+complexité O(n²) sur un fichier.
+
+Un `LineIndex` (débuts de ligne) est désormais calculé **une fois par fichier**
+et réutilisé via `partition_point` (O(log n)).
+
+Projet synthétique : 54 000 lignes, 4 500 fonctions.
+
+| Version | Temps |
+|---|---:|
+| avant (O(n²)) | 5,23 s |
+| après (`LineIndex`) | 1,46 s |
+
+→ **3,6× plus rapide** (−72 %), à comportement identique.
+
 ## Ce qui reste à faire
 
 - [x] **Corriger le shim `RawVec`** : la disposition réelle est `cap` à 0 et

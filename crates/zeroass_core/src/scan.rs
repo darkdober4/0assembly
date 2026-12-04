@@ -1331,8 +1331,46 @@ struct FnDef {
     offset: usize,
 }
 
+/// Index des débuts de ligne d'un source : évite de compter les lignes en
+/// rescannant tout le préfixe pour chaque fonction (O(n²) → O(log n)).
+#[derive(Debug, Clone)]
+struct LineIndex {
+    starts: Vec<usize>,
+}
+
+impl LineIndex {
+    fn new(s: &str) -> Self {
+        let mut starts = Vec::with_capacity(s.len() / 32 + 1);
+        starts.push(0);
+        for (i, b) in s.bytes().enumerate() {
+            if b == b'\n' {
+                starts.push(i + 1);
+            }
+        }
+        Self { starts }
+    }
+
+    /// Nombre de lignes avant `offset` (même valeur que
+    /// `s[..offset].lines().count()`).
+    fn line_count(&self, s: &str, offset: usize) -> usize {
+        let newlines = self.starts.partition_point(|&p| p <= offset) - 1;
+        newlines + usize::from(offset > 0 && s.as_bytes()[offset - 1] != b'\n')
+    }
+
+    /// Numéro de ligne 1-based de `offset`.
+    fn line_number(&self, s: &str, offset: usize) -> usize {
+        self.line_count(s, offset) + 1
+    }
+
+    /// Offset du début de la ligne contenant `offset`.
+    fn line_start(&self, offset: usize) -> usize {
+        let i = self.starts.partition_point(|&p| p <= offset) - 1;
+        self.starts[i]
+    }
+}
+
 /// Repère les définitions de fonctions dans un source déjà masqué.
-fn find_functions(masked: &str, language: &LangProfile) -> Vec<FnDef> {
+fn find_functions(masked: &str, language: &LangProfile, lines: &LineIndex) -> Vec<FnDef> {
     let mut out: Vec<FnDef> = Vec::new();
     let mut seen: HashSet<(String, usize)> = HashSet::new();
 
@@ -1354,7 +1392,7 @@ fn find_functions(masked: &str, language: &LangProfile) -> Vec<FnDef> {
             if name.ends_with("_portable") || name.ends_with("_0ass_asm") {
                 continue;
             }
-            let line = masked[..name_match.start()].lines().count();
+            let line = lines.line_count(masked, name_match.start());
             if seen.insert((name.clone(), line)) {
                 out.push(FnDef {
                     name,
@@ -1369,7 +1407,13 @@ fn find_functions(masked: &str, language: &LangProfile) -> Vec<FnDef> {
 }
 
 /// Détermine la fin du corps d'une fonction selon le style du langage.
-fn body_end(masked: &str, masked_chars: &[char], def_offset: usize, style: BodyStyle) -> usize {
+fn body_end(
+    masked: &str,
+    masked_chars: &[char],
+    def_offset: usize,
+    style: BodyStyle,
+    lines: &LineIndex,
+) -> usize {
     match style {
         BodyStyle::Braces => {
             let Some(open) = masked_chars[def_offset..]
@@ -1397,7 +1441,7 @@ fn body_end(masked: &str, masked_chars: &[char], def_offset: usize, style: BodyS
             masked.len()
         }
         BodyStyle::Indent => {
-            let def_line_start = masked[..def_offset].rfind('\n').map(|p| p + 1).unwrap_or(0);
+            let def_line_start = lines.line_start(def_offset);
             let def_indent = masked[def_line_start..def_offset]
                 .chars()
                 .take_while(|c| *c == ' ' || *c == '\t')
@@ -1418,7 +1462,7 @@ fn body_end(masked: &str, masked_chars: &[char], def_offset: usize, style: BodyS
             masked.len()
         }
         BodyStyle::End => {
-            let def_line_start = masked[..def_offset].rfind('\n').map(|p| p + 1).unwrap_or(0);
+            let def_line_start = lines.line_start(def_offset);
             let def_indent = masked[def_line_start..def_offset]
                 .chars()
                 .take_while(|c| *c == ' ' || *c == '\t')
@@ -1857,18 +1901,19 @@ pub fn scan_file(path: &Path, rel_path: &str, language: &LangProfile) -> Vec<Sca
 /// Analyse un contenu source et retourne ses candidats.
 pub fn scan_source(src: &str, rel_path: &str, language: &LangProfile) -> Vec<ScanHit> {
     let masked = mask_source(src, language);
+    let lines = LineIndex::new(&masked);
     let chars: Vec<char> = masked.chars().collect();
     let mut hits = Vec::new();
 
-    for def in find_functions(&masked, language) {
-        let end = body_end(&masked, &chars, def.offset, language.body);
+    for def in find_functions(&masked, language, &lines) {
+        let end = body_end(&masked, &chars, def.offset, language.body, &lines);
         let body: String = chars[def.offset..end.min(chars.len())].iter().collect();
         let (signals, score, metrics) = detect_signals(&body, language);
         if score < MIN_CANDIDATE_SCORE {
             continue;
         }
-        let start_line = masked[..def.offset].lines().count() + 1;
-        let end_line = masked[..end.min(masked.len())].lines().count() + 1;
+        let start_line = lines.line_number(&masked, def.offset);
+        let end_line = lines.line_number(&masked, end.min(masked.len()));
         let confidence = match signals.len() {
             0..=1 => Confidence::Low,
             2 => Confidence::Medium,
@@ -2082,5 +2127,43 @@ mod asm_mask_regression {
             let portable = mask_source_portable(src, lang);
             assert_eq!(asm, portable, "divergence sur l'echantillon {i}");
         }
+    }
+}
+
+#[cfg(test)]
+mod line_index_tests {
+    use super::*;
+
+    #[test]
+    fn line_index_matches_str_lines() {
+        let samples = [
+            "", "a", "a\n", "a\nb", "a\nb\n", "a\n\nb", "a\r\nb", "a\nb\nc",
+        ];
+        for src in samples {
+            let idx = LineIndex::new(src);
+            for offset in (0..=src.len()).filter(|&o| src.is_char_boundary(o)) {
+                assert_eq!(
+                    idx.line_count(src, offset),
+                    src[..offset].lines().count(),
+                    "line_count: src={src:?} off={offset}"
+                );
+                assert_eq!(
+                    idx.line_number(src, offset),
+                    src[..offset].lines().count() + 1,
+                    "line_number: src={src:?} off={offset}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn line_start_is_the_current_line() {
+        let src = "a\nbb\nccc";
+        let idx = LineIndex::new(src);
+        assert_eq!(idx.line_start(0), 0);
+        assert_eq!(idx.line_start(2), 2);
+        assert_eq!(idx.line_start(3), 2);
+        assert_eq!(idx.line_start(5), 5);
+        assert_eq!(idx.line_start(src.len()), 5);
     }
 }
