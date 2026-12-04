@@ -389,7 +389,14 @@ boucles SIMD sont des **scans d'octets** :
 - `LineIndex::new` : `memchr_iter('\n')` (AVX2 runtime) au lieu d'un `for` par octet ;
 - `mask_range` : `memchr('\n')` + `fill` (memset vectorisé) au lieu d'un `if` par octet ;
 - `count_keyword` : `memmem::find_iter` (memchr/two-way) au lieu du scan naïf ;
-- `count_indexing` : `memchr('[')` + parcours octets, sans `Vec<char>`.
+- `count_indexing` : `memchr('[')` + parcours octets, sans `Vec<char>` ;
+- `body_end` : `memchr2('{', '}')` pour sauter d'accolade en accolade ;
+- `line_start` : `memchr_iter('\n')` (chemin de conversion).
+
+Petits helpers : `stats::median` utilise `select_nth_unstable_by` (O(n) au lieu
+d'un tri complet), `parse_share_output` accumule le total pendant le parsing
+(plus de second parcours `BTreeMap`), et `by_id`/`is_label_char` sont revenus
+en Rust pur.
 
 Mesures : projet synthétique **0,97 → 0,91 s** (~6 %), dépôt
 **0,135 → 0,128 s** (~5 %). Le reste du temps est le regex de
