@@ -2,6 +2,7 @@
 name = "zeroass_engine"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Moteur 0ass : construction, mesure, génération assembleur"
 

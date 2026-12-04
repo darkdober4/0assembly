@@ -7,7 +7,6 @@ version = "0.8.7"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
-description = "0ass — recherche et verification de fonctions convertibles en assembleur"
 
 [workspace.dependencies]
 zeroass_core = { path = "crates/zeroass_core" }
