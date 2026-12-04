@@ -19,6 +19,11 @@ command = "target\\release\\0ass.exe scan --project . --no-bench --report %TEMP%
 warmup = 2
 runs = 10
 
+[capture]
+# Capture interactive : l'interface graphique (la CLI sort aussitôt sans args).
+# Le build reste celui de [build] (workspace complet).
+binary = "target\\release\\0ass-gui.exe"
+
 [verify]
 check = ["cargo check"]
 test = ["cargo test"]
