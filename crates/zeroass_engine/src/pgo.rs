@@ -24,7 +24,43 @@ pub struct PgoOutcome {
     pub mde_pct: f64,
     pub significant: bool,
     pub profdata: Option<PathBuf>,
+    /// Copie suffixée du binaire optimisé (`<nom>-MSVC` / `<nom>-PGO`).
+    pub binary: Option<PathBuf>,
     pub message: String,
+}
+
+/// Binaire du projet : `[build].binary` s'il est renseigné, sinon le premier
+/// mot de `[run].command` (avec `.exe` ajouté sous Windows si nécessaire).
+fn resolve_binary(project: &Path, profile: &ProjectProfile) -> Option<PathBuf> {
+    let configured = profile.build.binary.trim();
+    if !configured.is_empty() {
+        let p = project.join(configured);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let first = profile.run.command.split_whitespace().next()?;
+    let mut p = project.join(first);
+    if !p.is_file() && cfg!(windows) && p.extension().is_none() {
+        p.set_extension("exe");
+    }
+    p.is_file().then_some(p)
+}
+
+/// Copie le binaire sous `<nom>-<suffixe><ext>` et renvoie le chemin.
+fn tagged_copy(binary: &Path, suffix: &str) -> Result<PathBuf> {
+    let stem = binary
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "binaire".into());
+    let ext = binary
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    let out = binary.with_file_name(format!("{stem}-{suffix}{ext}"));
+    std::fs::copy(binary, &out)
+        .with_context(|| format!("copie de {} vers {}", binary.display(), out.display()))?;
+    Ok(out)
 }
 
 /// Toolchain de secours si la toolchain courante ne fournit pas le runtime de
@@ -270,11 +306,26 @@ pub fn run_pgo(project: &Path, report_dir: Option<&Path>) -> Result<PgoOutcome> 
         &with_tc(vec![("RUSTFLAGS".to_string(), use_flag)]),
     )?;
 
+    // 5 bis. Copie suffixée du binaire (le binaire d'origine reste en place,
+    // pour que `[run]` continue de fonctionner).
+    let suffix = if toolchain
+        .as_deref()
+        .map(|t| t.contains("msvc"))
+        .unwrap_or(false)
+        || cfg!(target_env = "msvc")
+    {
+        "MSVC"
+    } else {
+        "PGO"
+    };
+    let binary = resolve_binary(project, &profile)
+        .and_then(|bin| tagged_copy(&bin, suffix).ok());
+
     // 6. Mesure après.
     let after = runner::measure(&CommandSpec::new(&run_cmd, project), warmup, runs)?;
     let cmp = compare(&before, &after);
 
-    let message = if cmp.mad_pct > 5.0 {
+    let mut message = if cmp.mad_pct > 5.0 {
         format!(
             "PGO : mesure NON FIABLE (bruit {:.1} % > 5 %) — {:.2} → {:.2} ms",
             cmp.mad_pct, cmp.before_ms, cmp.after_ms
@@ -285,6 +336,9 @@ pub fn run_pgo(project: &Path, report_dir: Option<&Path>) -> Result<PgoOutcome> 
             cmp.local_gain_pct, cmp.before_ms, cmp.after_ms, cmp.mad_pct, cmp.mde_pct
         )
     };
+    if let Some(b) = &binary {
+        message.push_str(&format!(" · binaire : {}", b.display()));
+    }
 
     Ok(PgoOutcome {
         before_ms: cmp.before_ms,
@@ -294,6 +348,7 @@ pub fn run_pgo(project: &Path, report_dir: Option<&Path>) -> Result<PgoOutcome> 
         mde_pct: cmp.mde_pct,
         significant: cmp.significant,
         profdata: Some(merged),
+        binary,
         message,
     })
 }

@@ -10,6 +10,8 @@ source_roots = ["crates"]
 
 [build]
 command = "cargo build --release"
+# Binaire optimisé ; une copie suffixée `-MSVC` est produite par PGO.
+binary = "target\\release\\0ass.exe"
 
 [run]
 # Un scan complet du projet, rapport écrit hors du dépôt.
