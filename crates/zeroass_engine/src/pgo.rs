@@ -4,6 +4,7 @@
 //! exécution de la charge `[run]`, fusion du profil, rebuild optimisé, mesure.
 //! La source du projet n'est **jamais** modifiée ; seul le binaire change.
 
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -282,40 +283,6 @@ fn tail(text: &str) -> String {
     lines.into_iter().rev().collect::<Vec<_>>().join("\n")
 }
 
-/// Exécute une ligne de commande via le shell de la plateforme, avec variables
-/// d'environnement.
-fn shell(line: &str, cwd: &Path, envs: &[(String, String)]) -> Result<(i32, String)> {
-    // Même normalisation que `Mesurer` (chemins relatifs sous Windows).
-    let line = crate::runner::normalize_command(line);
-    let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.args(["/C", &line]);
-        c
-    } else {
-        let mut c = Command::new("sh");
-        c.args(["-c", &line]);
-        c
-    };
-    cmd.current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for (k, v) in envs {
-        cmd.env(k, v);
-    }
-    let out = cmd
-        .output()
-        .with_context(|| format!("exécution impossible : {line}"))?;
-    Ok((
-        out.status.code().unwrap_or(-1),
-        format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ),
-    ))
-}
-
 /// Exécute une commande avec un délai maximum ; tue le processus au-delà.
 /// Renvoie `(code, sortie, expiré)`.
 fn shell_timeout(
@@ -391,10 +358,53 @@ fn shell_timeout(
     Ok((code, text, timed_out))
 }
 
+/// Construit le projet en diffusant la progression (`Compiling …`) à l'interface.
 fn build(project: &Path, command: &str, envs: &[(String, String)]) -> Result<()> {
-    let (code, text) = shell(command, project, envs)?;
-    if code != 0 {
-        bail!("build en échec (code {code}) :\n{}", tail(&text));
+    let line = crate::runner::normalize_command(command);
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/C", &line]);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.args(["-c", &line]);
+        c
+    };
+    cmd.current_dir(project)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("exécution impossible : {line}"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("stderr indisponible pour {line}"))?;
+    let reader = BufReader::new(stderr);
+    let mut full = String::new();
+    let mut compiling = 0usize;
+    for line in reader.lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        full.push_str(&line);
+        full.push('\n');
+        let t = line.trim();
+        if t.starts_with("Compiling") || t.starts_with("Building") || t.starts_with("Checking") {
+            compiling += 1;
+            progress(&format!("Compilation : {compiling} crate(s)…"));
+        }
+    }
+    let status = child
+        .wait()
+        .with_context(|| format!("attente de la fin de {line}"))?;
+    if !status.success() {
+        let code = status.code().unwrap_or(-1);
+        bail!("build en échec (code {code}) :\n{}", tail(&full));
     }
     Ok(())
 }

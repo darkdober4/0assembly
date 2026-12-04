@@ -1,0 +1,11 @@
+# Fins de ligne stables : 0ass travaille à l'octet près.
+* text=auto
+*.rs text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.bat text eol=crlf
+*.exe binary
+*.pdb binary

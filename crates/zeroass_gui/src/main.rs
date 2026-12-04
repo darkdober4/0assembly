@@ -164,6 +164,7 @@ impl App {
                         project_root: project.clone(),
                         report_root: Some(report_root.clone()),
                         skip_bench: false,
+                        skip_profile: false,
                     };
                     match campaign::run(&options) {
                         Ok(campaign) => TaskResult {

@@ -28,7 +28,8 @@ OPTIONS COMMUNS
   --project <chemin>    Racine du projet (défaut : répertoire courant)
   --report <chemin>     Dossier de rapport (défaut : %LOCALAPPDATA%/0ass/reports/<projet>)
   --json                Sortie JSON (report)
-  --no-bench            Ne pas exécuter le banc ni le profilage (scan statique seul)
+  --no-bench            Ne pas exécuter le banc
+  --no-profile          Ne pas profiler (pas de part de runtime mesurée)
   --runs <n>            Nombre d'exécutions mesurées (défaut : 30)
   --help                Cette aide
 ";
@@ -82,10 +83,11 @@ fn command_help(command: &str) -> String {
   Écrit un 0ass.toml à compléter (profil, mesure, vérifications)."
         }
         "scan" => {
-            "  0ass scan [--project <chemin>] [--no-bench]
+            "  0ass scan [--project <chemin>] [--no-bench] [--no-profile]
 
   Scanne le projet, écrit le rapport hors du projet.
-  --no-bench : scan statique seul, sans banc ni profilage."
+  --no-bench   : ne pas exécuter le banc de mesure.
+  --no-profile : ne pas profiler (part de runtime inconnue)."
         }
         "report" => {
             "  0ass report [--project <chemin>] [--json]
@@ -106,7 +108,8 @@ OPTIONS COMMUNS
   --project <chemin>    Racine du projet (défaut : répertoire courant)
   --report <chemin>     Dossier de rapport
   --json                Sortie JSON (report)
-  --no-bench            Ne pas exécuter le banc ni le profilage
+  --no-bench            Ne pas exécuter le banc
+  --no-profile          Ne pas profiler (part de runtime inconnue)
   --runs <n>            Nombre d'exécutions mesurées (défaut : 30)"
     )
 }
@@ -117,6 +120,7 @@ struct Options {
     report_root: Option<PathBuf>,
     json: bool,
     no_bench: bool,
+    no_profile: bool,
     runs: Option<u32>,
 }
 
@@ -127,6 +131,7 @@ impl Options {
             report_root: None,
             json: false,
             no_bench: false,
+            no_profile: false,
             runs: None,
         };
         let mut i = 0usize;
@@ -143,6 +148,7 @@ impl Options {
                 "--report" => o.report_root = Some(PathBuf::from(value(&mut i)?)),
                 "--json" => o.json = true,
                 "--no-bench" => o.no_bench = true,
+                "--no-profile" => o.no_profile = true,
                 "--runs" => {
                     let v = value(&mut i)?;
                     o.runs = Some(v.parse().context("--runs attend un entier")?);
@@ -238,6 +244,7 @@ fn cmd_scan(opts: &Options) -> Result<()> {
     let mut options = CampaignOptions::new(opts.project.clone());
     options.report_root = opts.report_root.clone();
     options.skip_bench = opts.no_bench;
+    options.skip_profile = opts.no_profile;
 
     let campaign = campaign::run(&options)?;
     println!("{}", campaign.summary_md);

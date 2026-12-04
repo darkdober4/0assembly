@@ -26,6 +26,8 @@ pub struct CampaignOptions {
     pub report_root: Option<PathBuf>,
     /// Ne pas exécuter le banc (scan statique seul).
     pub skip_bench: bool,
+    /// Ne pas profiler (pas de part de runtime mesurée).
+    pub skip_profile: bool,
 }
 
 impl CampaignOptions {
@@ -34,6 +36,7 @@ impl CampaignOptions {
             project_root: project_root.into(),
             report_root: None,
             skip_bench: false,
+            skip_profile: false,
         }
     }
 }
@@ -82,7 +85,7 @@ pub fn run(options: &CampaignOptions) -> Result<Campaign> {
     // `--no-bench` = scan statique seul, donc ni banc ni profilage. Le
     // profilage suppose un projet Cargo (build instrumenté `-Cprofile-generate`).
     let can_profile = root.join("Cargo.toml").is_file();
-    let shares = if options.skip_bench || !profile.is_measurable() || !can_profile {
+    let shares = if options.skip_profile || !profile.is_measurable() || !can_profile {
         None
     } else {
         match crate::pgo::share_by_function(root, None) {
