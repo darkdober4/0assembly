@@ -588,7 +588,11 @@ fn prefix_labels(text: &str, symbol: &str) -> String {
 
 /// Encode un bloc asm en littéral de chaîne Rust (pour `global_asm!`).
 fn asm_string_block(text: &str) -> String {
+    // Les accolades sont des délimiteurs de gabarit dans `asm!`/`global_asm!` :
+    // elles doivent être doublées, sinon « unmatched `}` found ».
     let escaped = text
+        .replace('{', "{{")
+        .replace('}', "}}")
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\n', "\\n");
@@ -1111,7 +1115,12 @@ fn rename_fn(src: &str, name: &str) -> String {
 
 /// Échappe une ligne d'assembleur pour l'insérer dans un littéral Rust.
 fn asm_string_literal(line: &str) -> String {
-    let escaped = line.replace('\\', "\\\\").replace('"', "\\\"");
+    // Accolades doublées : `asm!` les interprète comme des gabarits.
+    let escaped = line
+        .replace('{', "{{")
+        .replace('}', "}}")
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     format!("\"{escaped}\"")
 }
 
@@ -3151,6 +3160,13 @@ mod tests {
     fn extract_missing_modules_parses_stderr() {
         let stderr = "error[E0433]: cannot find `mods` in the crate root\n";
         assert_eq!(extract_missing_modules(stderr), vec!["mods".to_string()]);
+    }
+
+    #[test]
+    fn asm_braces_are_escaped_for_templates() {
+        // `asm!`/`global_asm!` interprètent `{` et `}` : elles doivent être doublées.
+        assert_eq!(asm_string_literal("mov {rax}"), "\"mov {{rax}}\"");
+        assert_eq!(asm_string_block("a{b}c"), "\"a{{b}}c\"");
     }
 
     #[test]
