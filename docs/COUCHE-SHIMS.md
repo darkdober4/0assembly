@@ -336,6 +336,20 @@ Deux mécanismes supplémentaires ont été nécessaires :
    ne masquait plus les commentaires et détectait des `fn` dans les chaînes.
    Test de régression : `asm_mask_matches_portable_on_tricky_sources`.
 
+### Mesures de performance (x86_64, release)
+
+| Fonction | asm | repli Rust | verdict |
+|---|---:|---:|---|
+| `mask_source` (A39) | 384,7 ms | 367,8 ms | asm **1,05× plus lent** |
+| `body_end` (A27) | 54,0 ms | 40,2 ms | asm **1,34× plus lent** |
+| scan complet du dépôt | 0,226 s | 0,224 s | dans le bruit |
+
+Conclusion : pour une fonction **non vectorisable**, la conversion asm ne bat
+pas rustc — c'est le même codegen, avec en plus la perte d'inlining et le
+wrapper `black_box`. Une conversion ne doit être gardée que si `measure`
+montre un gain réel. Les cibles rentables sont les **boucles vectorisables**
+compilées avec `target_cpu=native`/AVX2, pas les petits helpers.
+
 ## Ce qui reste à faire
 
 - [x] **Corriger le shim `RawVec`** : la disposition réelle est `cap` à 0 et
