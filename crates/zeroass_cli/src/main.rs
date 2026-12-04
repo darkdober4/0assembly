@@ -197,6 +197,7 @@ runs = 30
 # [asm]
 # target_cpu = "generic"
 # full_export = false   # true = écrire aussi le remplacement des fonctions non autonomes
+# keep_fallback = false # true = garder le repli compilé (résout les appels externes)
 
 # [profile]
 # linux = "perf record -g -- cargo bench"

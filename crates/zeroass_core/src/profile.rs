@@ -39,6 +39,13 @@ pub struct AsmInfo {
     /// artefacts lourds réservés aux fonctions autonomes.
     #[serde(default)]
     pub full_export: bool,
+    /// Conserver le repli portable **compilé** sur l'architecture cible (jamais
+    /// exécuté). Ses dépendances restent alors présentes dans le binaire, ce qui
+    /// permet aux `call` de l'assembleur de se résoudre à l'édition de liens.
+    /// La conversion est vérifiée par un build ; en cas d'échec, la source est
+    /// restaurée.
+    #[serde(default)]
+    pub keep_fallback: bool,
 }
 
 /// Commandes de vérification exécutées avant et après chaque réécriture.

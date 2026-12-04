@@ -178,7 +178,14 @@ test  = ["cargo test"]        # le comportement reste le même ?
 [asm]
 target_cpu = "generic"
 full_export = false   # true = remplacement écrit aussi pour les non autonomes
+keep_fallback = false # true = garder le repli compilé (résout les appels externes)
 ```
+
+`keep_fallback = true` compile le repli portable **sur l'architecture cible**
+(jamais exécuté, via `black_box(false)`). Ses dépendances restent alors dans le
+binaire : les `call` de l'assembleur se résolvent à l'édition de liens. La
+conversion est **vérifiée par un `cargo build`** ; en cas d'échec, la source est
+restaurée.
 
 L'export en lot écrit `autonomy.json` **au fur et à mesure** : une interruption ne
 perd pas le travail déjà fait. Par défaut, le remplacement Rust n'est écrit que

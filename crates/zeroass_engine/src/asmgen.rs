@@ -30,6 +30,20 @@ fn asm_target_cpu() -> Option<String> {
     ASM_TARGET_CPU.lock().ok().and_then(|g| g.clone())
 }
 
+/// Repli portable conservé (compilé mais jamais exécuté) : garde en vie les
+/// symboles appelés par l'assembleur.
+static ASM_KEEP_FALLBACK: Mutex<bool> = Mutex::new(false);
+
+fn set_asm_keep_fallback(value: bool) {
+    if let Ok(mut guard) = ASM_KEEP_FALLBACK.lock() {
+        *guard = value;
+    }
+}
+
+fn keep_fallback_enabled() -> bool {
+    ASM_KEEP_FALLBACK.lock().map(|g| *g).unwrap_or(false)
+}
+
 /// Vrai si l'asm est compilé pour un jeu d'instructions plus large que le
 /// x86-64 générique (nécessite une détection à l'exécution + repli).
 fn asm_native_enabled() -> bool {
@@ -1208,6 +1222,54 @@ fn build_replacement(entry: &GenFn, arch: &str) -> String {
         );
     }
 
+    if keep_fallback_enabled() {
+        // Repli conservé : compilé sur l'architecture cible mais jamais exécuté.
+        // Il maintient dans le binaire les symboles que l'assembleur appelle.
+        return format!(
+            r#"// 0ass : repli portable (corps d'origine) pour les autres architectures.
+#[cfg(not(target_arch = "{arch}"))]
+{vis_kw}{unsafe_kw}fn {name}({params}){ret} {body}
+
+// 0ass : repli conservé, compilé ici mais jamais exécuté — il garde en vie
+// les symboles appelés par l'assembleur (dépendances, monomorphisations).
+#[cfg(target_arch = "{arch}")]
+#[allow(dead_code)]
+{vis_kw}{unsafe_kw}fn {name}_portable({params}){ret} {body}
+
+// 0ass : implémentation assembleur ({arch}), générée et mesurée.
+#[cfg(target_arch = "{arch}")]
+#[allow(improper_ctypes_definitions)]
+#[unsafe(naked)]
+{unsafe_kw}extern "C" fn {symbol}({naked_params}){ret} {{
+    core::arch::naked_asm!(
+{asm}    );
+}}
+{data_block}
+// 0ass : wrapper — signature publique inchangée, le reste du programme compile.
+#[cfg(target_arch = "{arch}")]
+{vis_kw}{unsafe_kw}fn {name}({params}){ret} {{
+    if std::hint::black_box(false) {{
+        {name}_portable({args})
+    }} else {{
+        {symbol}({args})
+    }}
+}}
+"#,
+            vis_kw = vis_kw,
+            unsafe_kw = unsafe_kw,
+            name = name,
+            params = params,
+            ret = sig.ret,
+            body = body,
+            symbol = symbol,
+            naked_params = naked_params,
+            asm = asm,
+            data_block = data_block,
+            args = args,
+            arch = arch,
+        );
+    }
+
     format!(
         r#"// 0ass : repli portable (corps d'origine, inchangé) — utilisé si le chemin
 // assembleur n'est pas pris (autre architecture, build portable).
@@ -2125,6 +2187,25 @@ fn locate_function_full(src: &str, name: &str) -> Option<(usize, usize, usize)> 
     None
 }
 
+/// Compile le crate (`cargo build`, profil dev) pour vérifier que le lien passe.
+fn verify_link(crate_root: &Path) -> Result<()> {
+    let out = std::process::Command::new("cargo")
+        .arg("build")
+        .current_dir(crate_root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .with_context(|| "cargo introuvable pour vérifier le lien")?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    let tail: Vec<&str> = err.lines().rev().take(12).collect();
+    let tail = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+    bail!("cargo build :\n{tail}")
+}
+
 /// Chemin du fichier source d'un candidat (résolu projet → racine du manifeste).
 pub fn resolve_source_for(project: &Path, report_dir: &Path, id: &str) -> Result<PathBuf> {
     let manifest = crate::campaign::load_manifest(report_dir)?;
@@ -2634,6 +2715,7 @@ pub fn export_all(project: &Path, report_dir: &Path) -> Result<BatchOutcome> {
     // Jeu d'instructions demandé par le profil du projet.
     let profile = ProjectProfile::load_or_default(project);
     set_asm_target_cpu(profile.asm.target_cpu.clone());
+    set_asm_keep_fallback(profile.asm.keep_fallback);
     let full_export = profile.asm.full_export;
 
     // Regroupement par crate.
@@ -2857,8 +2939,14 @@ fn generate_inner(
     let manifest_path = report_dir.join("manifest.json");
     let manifest: Manifest = serde_json::from_str(&std::fs::read_to_string(&manifest_path)?)
         .with_context(|| format!("lecture de {}", manifest_path.display()))?;
-    // Jeu d'instructions demandé par le profil du projet.
-    set_asm_target_cpu(ProjectProfile::load_or_default(project).asm.target_cpu);
+    // Réglages demandés par le profil du projet.
+    let profile = ProjectProfile::load_or_default(project);
+    set_asm_target_cpu(profile.asm.target_cpu.clone());
+    set_asm_keep_fallback(profile.asm.keep_fallback);
+    // Repli conservé : on accepte des appels externes (le repli les garde dans
+    // le binaire) et on vérifie le lien après écriture.
+    let allow_external = profile.asm.keep_fallback;
+    let strict = strict && !(write_source && allow_external);
 
     let candidate = manifest
         .candidates
@@ -2912,8 +3000,9 @@ fn generate_inner(
     let modified = rewrite_all(&src_norm, &entries, &arch);
 
     if write_source {
-        // Garde-fou : on n'écrit jamais une source qui ne se lierait pas.
-        if !top.external.is_empty() {
+        // Garde-fou : sans repli conservé, on n'écrit jamais une source qui ne
+        // se lierait pas.
+        if !top.external.is_empty() && !allow_external {
             bail!(
                 "{} non convertible en source : {} appel(s) externe(s) non résoluble(s).",
                 candidate.fn_name,
@@ -2924,6 +3013,17 @@ fn generate_inner(
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(&src_path, &modified)?;
+
+        // Avec repli conservé : le lien doit être vérifié. En cas d'échec, on
+        // restaure la source (aucune modification laissée derrière).
+        if !top.external.is_empty() {
+            let crate_root = find_cargo_root_from(&src_path)
+                .ok_or_else(|| anyhow!("aucun Cargo.toml pour vérifier le lien"))?;
+            if let Err(e) = verify_link(&crate_root) {
+                let _ = std::fs::write(&src_path, &src);
+                bail!("conversion rejetée (lien en échec), source restaurée : {e}");
+            }
+        }
     }
 
     let asm_dir = report_dir.join("asm");
