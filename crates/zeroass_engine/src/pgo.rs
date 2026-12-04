@@ -55,6 +55,111 @@ fn resolve_binary(project: &Path, profile: &ProjectProfile) -> Option<PathBuf> {
     discover_binary(project)
 }
 
+/// Binaire de capture : `[capture].binary`, sinon `[build].binary`/`[run]`.
+///
+/// Le chemin explicite est renvoyé même s'il n'existe pas encore : le build
+/// instrumenté le crée avant le lancement.
+fn capture_binary(project: &Path, profile: &ProjectProfile) -> Option<PathBuf> {
+    let explicit = profile.capture.binary.trim();
+    if !explicit.is_empty() {
+        return Some(project.join(explicit));
+    }
+    let build_binary = profile.build.binary.trim();
+    if !build_binary.is_empty() {
+        // Le build de capture le crée : on accepte le chemin même absent.
+        return Some(project.join(build_binary));
+    }
+    resolve_binary(project, profile).or_else(|| discover_binary(project))
+}
+
+/// Commande de build de capture : `[capture].build`, sinon `[build].command`.
+fn capture_build_command(profile: &ProjectProfile) -> String {
+    if !profile.capture.build.trim().is_empty() {
+        profile.capture.build.clone()
+    } else if profile.build.command.trim().is_empty() {
+        "cargo build --release".to_string()
+    } else {
+        profile.build.command.clone()
+    }
+}
+
+/// Binaire du build (pour le tag PGO) : `[build].binary` même s'il n'existe
+/// pas encore, sinon résolution classique.
+fn build_binary(project: &Path, profile: &ProjectProfile) -> Option<PathBuf> {
+    let configured = profile.build.binary.trim();
+    if !configured.is_empty() {
+        return Some(project.join(configured));
+    }
+    resolve_binary(project, profile).or_else(|| discover_binary(project))
+}
+
+/// Dossier `target` dédié aux builds PGO : stable pour le projet (indépendant
+/// du dossier de rapport), afin que les dépendances instrumentées restent en
+/// cache entre deux captures.
+fn pgo_target_dir(project: &Path) -> PathBuf {
+    project.join("target").join("0ass-pgo-target")
+}
+
+/// Binaire lancé par `[run]` (premier mot), s'il vit sous `target/`.
+fn run_binary(project: &Path, profile: &ProjectProfile) -> Option<PathBuf> {
+    let first = profile
+        .run
+        .command
+        .split_whitespace()
+        .next()?
+        .trim_matches('"');
+    let mut path = if Path::new(first).is_absolute() {
+        PathBuf::from(first)
+    } else {
+        project.join(first)
+    };
+    if !path.is_file() && cfg!(windows) && path.extension().is_none() {
+        path.set_extension("exe");
+    }
+    if path.starts_with(project.join("target")) {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+/// Copie les binaires produits dans le target PGO vers `target/release/...`,
+/// aux emplacements attendus par `[run]` et `[capture].binary`.
+fn sync_pgo_binaries(project: &Path, pgo_target: &Path, binaries: &[PathBuf]) -> Result<()> {
+    let src_release = pgo_target.join("release");
+    let dst_release = project.join("target").join("release");
+    for dst in binaries {
+        let Ok(rel) = dst.strip_prefix(&dst_release) else {
+            continue;
+        };
+        let src = src_release.join(rel);
+        if !src.is_file() {
+            continue;
+        }
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(&src, dst)
+            .with_context(|| format!("copie de {} vers {}", src.display(), dst.display()))?;
+    }
+    Ok(())
+}
+
+/// Env de build PGO : toolchain + target dédié + variables supplémentaires.
+fn pgo_envs(
+    tc_env: &[(String, String)],
+    pgo_target: &Path,
+    extra: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let mut out = tc_env.to_vec();
+    out.extend(extra);
+    out.push((
+        "CARGO_TARGET_DIR".to_string(),
+        pgo_target.to_string_lossy().to_string(),
+    ));
+    out
+}
+
 /// Copie le binaire sous `<nom>-<suffixe><ext>` et renvoie le chemin.
 fn tagged_copy(binary: &Path, suffix: &str) -> Result<PathBuf> {
     let stem = binary
@@ -444,27 +549,16 @@ pub fn run_pgo_capture(project: &Path, report_dir: Option<&Path>) -> Result<PgoO
     let Some(profdata_tool) = profdata_of(toolchain.as_deref()) else {
         bail!("PGO : llvm-profdata introuvable (`rustup component add llvm-tools-preview`)");
     };
-    let binary = resolve_binary(project, &profile)
-        .or_else(|| discover_binary(project))
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "PGO (capture) : binaire introuvable. Construis le projet \
-                 (`cargo build --release`) ou renseigne [build].binary"
-            )
-        })?;
-    let build_cmd = if profile.build.command.trim().is_empty() {
-        "cargo build --release".to_string()
-    } else {
-        profile.build.command.clone()
-    };
+    let binary = capture_binary(project, &profile).ok_or_else(|| {
+        anyhow::anyhow!(
+            "PGO (capture) : binaire introuvable. Renseigne [capture].binary \
+             (binaire interactif) ou [build].binary"
+        )
+    })?;
+    let build_cmd = capture_build_command(&profile);
     let tc_env: Vec<(String, String)> = match &toolchain {
         Some(tc) => vec![("RUSTUP_TOOLCHAIN".to_string(), tc.clone())],
         None => Vec::new(),
-    };
-    let with_tc = |extra: Vec<(String, String)>| -> Vec<(String, String)> {
-        let mut all = tc_env.clone();
-        all.extend(extra);
-        all
     };
 
     let work = match report_dir {
@@ -475,20 +569,25 @@ pub fn run_pgo_capture(project: &Path, report_dir: Option<&Path>) -> Result<PgoO
     let _ = std::fs::remove_dir_all(&prof_dir);
     std::fs::create_dir_all(&prof_dir)?;
 
-    // Sauvegarde du binaire d'origine (restauration si le gain n'est pas probant).
-    let backup = work.join("binary-original");
-    std::fs::copy(&binary, &backup)
-        .with_context(|| format!("sauvegarde de {}", binary.display()))?;
+    let pgo_target = pgo_target_dir(project);
+    let capture_bins: Vec<PathBuf> = {
+        let mut bins = vec![binary.clone()];
+        if let Some(run_bin) = run_binary(project, &profile) {
+            bins.push(run_bin);
+        }
+        bins
+    };
 
-    // 1. Mesure de référence (seulement si une charge [run] existe).
+    // 1. Build normal + mesure de référence (seulement si une charge [run] existe).
+    progress("PGO (capture) : build de référence…");
+    build(project, &build_cmd, &pgo_envs(&tc_env, &pgo_target, vec![]))?;
+    sync_pgo_binaries(project, &pgo_target, &capture_bins)?;
     let measure_cmd = profile.run.command.trim().to_string();
     let warmup = profile.run.warmup.max(1);
     let runs = profile.run.runs.max(10);
     let before = if measure_cmd.is_empty() {
         None
     } else {
-        progress("PGO (capture) : build de référence…");
-        build(project, &build_cmd, &with_tc(vec![]))?;
         progress("PGO (capture) : mesure de référence…");
         Some(runner::measure(
             &CommandSpec::new(&measure_cmd, project),
@@ -497,16 +596,49 @@ pub fn run_pgo_capture(project: &Path, report_dir: Option<&Path>) -> Result<PgoO
         )?)
     };
 
-    // 2. Build instrumenté.
+    // 2. Sauvegarde du binaire d'origine (après le build normal). `restore`
+    // remet le binaire d'origine en cas d'échec ; sans original, il rebuilde
+    // proprement pour ne pas laisser un binaire instrumenté.
+    let backup = work.join("binary-original");
+    let had_binary = binary.is_file();
+    if had_binary {
+        std::fs::copy(&binary, &backup)
+            .with_context(|| format!("sauvegarde de {}", binary.display()))?;
+    }
+    let restore = |binary: &Path| {
+        if had_binary {
+            let _ = std::fs::copy(&backup, binary);
+        } else {
+            let _ = build(project, &build_cmd, &pgo_envs(&tc_env, &pgo_target, vec![]));
+            let _ = sync_pgo_binaries(project, &pgo_target, &capture_bins);
+        }
+    };
+
+    // 3. Build instrumenté.
     progress("PGO (capture) : build instrumenté…");
     let gen_flag = format!("-Cprofile-generate={}", prof_dir.display());
     build(
         project,
         &build_cmd,
-        &with_tc(vec![("RUSTFLAGS".to_string(), gen_flag)]),
+        &pgo_envs(
+            &tc_env,
+            &pgo_target,
+            vec![
+                ("RUSTFLAGS".to_string(), gen_flag),
+                ("CARGO_PROFILE_RELEASE_LTO".to_string(), "false".to_string()),
+            ],
+        ),
     )?;
+    sync_pgo_binaries(project, &pgo_target, &capture_bins)?;
+    if !binary.is_file() {
+        restore(&binary);
+        bail!(
+            "PGO (capture) : binaire introuvable après build : {}",
+            binary.display()
+        );
+    }
 
-    // 3. Capture : on lance le programme pour l'utilisateur.
+    // 4. Capture : on lance le programme pour l'utilisateur.
     progress("PGO (capture) : à vous — utilisez le programme, puis quittez-le…");
     eprintln!(
         "PGO (capture) : utilisez le programme, puis quittez-le. \
@@ -515,6 +647,9 @@ pub fn run_pgo_capture(project: &Path, report_dir: Option<&Path>) -> Result<PgoO
     let mut cmd = Command::new(&binary);
     cmd.current_dir(project)
         .env("LLVM_PROFILE_FILE", prof_dir.join("capture-%p.profraw"));
+    if !profile.capture.args.trim().is_empty() {
+        cmd.args(profile.capture.args.split_whitespace());
+    }
     for (k, v) in &tc_env {
         cmd.env(k, v);
     }
@@ -532,7 +667,7 @@ pub fn run_pgo_capture(project: &Path, report_dir: Option<&Path>) -> Result<PgoO
         eprintln!("PGO (capture) : le programme s'est terminé avec {status}");
     }
 
-    // 4. Fusion du profil.
+    // 5. Fusion du profil.
     progress("PGO (capture) : fusion du profil…");
     let mut profraw: Vec<PathBuf> = std::fs::read_dir(&prof_dir)?
         .flatten()
@@ -542,7 +677,7 @@ pub fn run_pgo_capture(project: &Path, report_dir: Option<&Path>) -> Result<PgoO
     profraw.sort();
     if profraw.is_empty() {
         // Rien n'a été exécuté : on restaure et on s'arrête.
-        let _ = std::fs::copy(&backup, &binary);
+        restore(&binary);
         bail!("PGO (capture) : aucun profil collecté (le programme n'a rien exécuté ?)");
     }
     let merged = work.join("merged.profdata");
@@ -555,26 +690,31 @@ pub fn run_pgo_capture(project: &Path, report_dir: Option<&Path>) -> Result<PgoO
         .output()
         .with_context(|| "llvm-profdata introuvable")?;
     if !out.status.success() {
-        let _ = std::fs::copy(&backup, &binary);
+        restore(&binary);
         bail!(
             "llvm-profdata merge a échoué :\n{}",
             tail(&String::from_utf8_lossy(&out.stderr))
         );
     }
 
-    // 5. Rebuild optimisé.
+    // 6. Rebuild optimisé.
     progress("PGO (capture) : rebuild optimisé…");
     let use_flag = format!("-Cprofile-use={}", merged.display());
     if let Err(e) = build(
         project,
         &build_cmd,
-        &with_tc(vec![("RUSTFLAGS".to_string(), use_flag)]),
+        &pgo_envs(
+            &tc_env,
+            &pgo_target,
+            vec![("RUSTFLAGS".to_string(), use_flag)],
+        ),
     ) {
-        let _ = std::fs::copy(&backup, &binary);
+        restore(&binary);
         bail!("rebuild PGO en échec, binaire restauré : {e}");
     }
+    sync_pgo_binaries(project, &pgo_target, &capture_bins)?;
 
-    // 6. Copie suffixée.
+    // 7. Copie suffixée.
     let suffix = if toolchain
         .as_deref()
         .map(|t| t.contains("msvc"))
@@ -587,7 +727,7 @@ pub fn run_pgo_capture(project: &Path, report_dir: Option<&Path>) -> Result<PgoO
     };
     let mut tagged = tagged_copy(&binary, suffix).ok();
 
-    // 7. Mesure après + décision.
+    // 8. Mesure après + décision.
     let mut message;
     let mut gain = 0.0;
     let mut mad = 0.0;
@@ -608,8 +748,7 @@ pub fn run_pgo_capture(project: &Path, report_dir: Option<&Path>) -> Result<PgoO
         let reliable = cmp.mad_pct <= 5.0;
         if !reliable || !cmp.significant || cmp.local_gain_pct <= 0.0 {
             // Restauration : le profil n'apporte rien de prouvé.
-            std::fs::copy(&backup, &binary)
-                .with_context(|| format!("restauration de {}", binary.display()))?;
+            restore(&binary);
             if let Some(t) = &tagged {
                 let _ = std::fs::remove_file(t);
             }
@@ -734,10 +873,22 @@ pub fn run_pgo(project: &Path, report_dir: Option<&Path>) -> Result<PgoOutcome> 
     let _ = std::fs::remove_dir_all(&prof_dir);
     std::fs::create_dir_all(&prof_dir)
         .with_context(|| format!("création de {}", prof_dir.display()))?;
+    let pgo_target = pgo_target_dir(project);
+    let pgo_bins: Vec<PathBuf> = {
+        let mut bins = Vec::new();
+        if let Some(bin) = build_binary(project, &profile) {
+            bins.push(bin);
+        }
+        if let Some(run_bin) = run_binary(project, &profile) {
+            bins.push(run_bin);
+        }
+        bins
+    };
 
     // 1. Référence : build normal (généralement déjà en cache) + mesure.
     progress("PGO : build de référence…");
-    build(project, &build_cmd, &with_tc(vec![]))?;
+    build(project, &build_cmd, &pgo_envs(&tc_env, &pgo_target, vec![]))?;
+    sync_pgo_binaries(project, &pgo_target, &pgo_bins)?;
     progress("PGO : mesure de référence…");
     let before = runner::measure(&CommandSpec::new(&run_cmd, project), warmup, runs)?;
 
@@ -747,8 +898,16 @@ pub fn run_pgo(project: &Path, report_dir: Option<&Path>) -> Result<PgoOutcome> 
     build(
         project,
         &build_cmd,
-        &with_tc(vec![("RUSTFLAGS".to_string(), gen_flag)]),
+        &pgo_envs(
+            &tc_env,
+            &pgo_target,
+            vec![
+                ("RUSTFLAGS".to_string(), gen_flag),
+                ("CARGO_PROFILE_RELEASE_LTO".to_string(), "false".to_string()),
+            ],
+        ),
     )?;
+    sync_pgo_binaries(project, &pgo_target, &pgo_bins)?;
 
     // 3. Exécution de la charge → .profraw.
     //    Une seule exécution suffit à collecter les compteurs du profil (la
@@ -811,8 +970,13 @@ pub fn run_pgo(project: &Path, report_dir: Option<&Path>) -> Result<PgoOutcome> 
     build(
         project,
         &build_cmd,
-        &with_tc(vec![("RUSTFLAGS".to_string(), use_flag)]),
+        &pgo_envs(
+            &tc_env,
+            &pgo_target,
+            vec![("RUSTFLAGS".to_string(), use_flag)],
+        ),
     )?;
+    sync_pgo_binaries(project, &pgo_target, &pgo_bins)?;
 
     // 5 bis. Copie suffixée du binaire (le binaire d'origine reste en place,
     // pour que `[run]` continue de fonctionner).
@@ -826,7 +990,7 @@ pub fn run_pgo(project: &Path, report_dir: Option<&Path>) -> Result<PgoOutcome> 
     } else {
         "PGO"
     };
-    let binary = resolve_binary(project, &profile).and_then(|bin| tagged_copy(&bin, suffix).ok());
+    let binary = build_binary(project, &profile).and_then(|bin| tagged_copy(&bin, suffix).ok());
 
     // 6. Mesure après.
     progress("PGO : mesure finale…");
@@ -920,17 +1084,27 @@ pub fn share_by_function(
     let _ = std::fs::remove_dir_all(&prof_dir);
     std::fs::create_dir_all(&prof_dir)
         .with_context(|| format!("création de {}", prof_dir.display()))?;
+    let pgo_target = pgo_target_dir(project);
+    let pgo_bins: Vec<PathBuf> = run_binary(project, &profile).into_iter().collect();
 
     // 1. Build instrumenté.
     progress("Profilage : build instrumenté…");
     build(
         project,
         &build_cmd,
-        &with_tc(vec![(
-            "RUSTFLAGS".to_string(),
-            format!("-Cprofile-generate={}", prof_dir.display()),
-        )]),
+        &pgo_envs(
+            &tc_env,
+            &pgo_target,
+            vec![
+                (
+                    "RUSTFLAGS".to_string(),
+                    format!("-Cprofile-generate={}", prof_dir.display()),
+                ),
+                ("CARGO_PROFILE_RELEASE_LTO".to_string(), "false".to_string()),
+            ],
+        ),
     )?;
+    sync_pgo_binaries(project, &pgo_target, &pgo_bins)?;
 
     // 2. Exécution de la charge → .profraw.
     progress("Profilage : exécution de la charge…");
@@ -946,14 +1120,16 @@ pub fn share_by_function(
     )?;
     if timed_out {
         // Toujours restaurer le binaire, même en cas d'échec.
-        let _ = build(project, &build_cmd, &with_tc(vec![]));
+        let _ = build(project, &build_cmd, &pgo_envs(&tc_env, &pgo_target, vec![]));
+        let _ = sync_pgo_binaries(project, &pgo_target, &pgo_bins);
         bail!(
             "profilage : la charge [run] ne s'est pas terminée en {RUN_TIMEOUT_SECS} s. \
              Programme interactif ? Renseigne une commande non interactive dans [run]"
         );
     }
     if code != 0 {
-        let _ = build(project, &build_cmd, &with_tc(vec![]));
+        let _ = build(project, &build_cmd, &pgo_envs(&tc_env, &pgo_target, vec![]));
+        let _ = sync_pgo_binaries(project, &pgo_target, &pgo_bins);
         bail!(
             "profilage : la charge [run] a échoué (code {code}) :\n{}",
             tail(&text)
@@ -962,7 +1138,8 @@ pub fn share_by_function(
 
     // 3. Restaure un binaire non instrumenté.
     progress("Profilage : restauration du binaire…");
-    build(project, &build_cmd, &with_tc(vec![]))?;
+    build(project, &build_cmd, &pgo_envs(&tc_env, &pgo_target, vec![]))?;
+    sync_pgo_binaries(project, &pgo_target, &pgo_bins)?;
 
     // 4. Fusion du profil.
     let mut profraw: Vec<PathBuf> = std::fs::read_dir(&prof_dir)?
@@ -1079,5 +1256,39 @@ mod share_tests {
         let shares = parse_share_output(text);
         assert!(!shares.contains_key("foo"));
         assert!((shares["bar"] - 100.0).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    #[test]
+    fn capture_defaults_fall_back_to_build_and_run() {
+        let mut profile = ProjectProfile::default();
+        profile.build.command = "cargo build --release --example workload".into();
+        profile.build.binary = "target/release/examples/workload.exe".into();
+        assert_eq!(
+            capture_build_command(&profile),
+            "cargo build --release --example workload"
+        );
+        // Sans [capture].binary, on retombe sur [build].binary (même s'il
+        // n'existe pas encore : le build le créera).
+        let path = capture_binary(Path::new("C:/projet"), &profile).unwrap();
+        assert!(path.ends_with("workload.exe"), "{}", path.display());
+    }
+
+    #[test]
+    fn capture_section_overrides_build_and_binary() {
+        let mut profile = ProjectProfile::default();
+        profile.build.command = "cargo build --release --example workload".into();
+        profile.capture.build = "cargo build --release --bin zer0".into();
+        profile.capture.binary = "target/release/zer0.exe".into();
+        assert_eq!(
+            capture_build_command(&profile),
+            "cargo build --release --bin zer0"
+        );
+        let path = capture_binary(Path::new("C:/projet"), &profile).unwrap();
+        assert!(path.ends_with("zer0.exe"), "{}", path.display());
     }
 }

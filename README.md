@@ -183,6 +183,16 @@ Pour les programmes interactifs (TUI).
 
 Si le gain n'est pas significatif, 0ass restaure le binaire d'origine.
 
+Si `[run]` pointe sur un workload synthétique, indiquez le binaire interactif
+dans `[capture]` (sinon 0ass lance `[build].binary`) :
+
+```toml
+[capture]
+build = "cargo build --release --bin mon-app"
+binary = "target/release/mon-app.exe"
+# args = "--demo"        # optionnel
+```
+
 ### Prérequis PGO
 
 - `llvm-profdata` : `rustup component add llvm-tools-preview`.

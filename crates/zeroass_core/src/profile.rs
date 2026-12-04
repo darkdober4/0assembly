@@ -7,6 +7,22 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+/// Réglages de la capture PGO interactive (bouton « PGO (capture) »).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CaptureInfo {
+    /// Commande de build instrumentée pour la capture.
+    /// Défaut : `[build].command`.
+    #[serde(default)]
+    pub build: String,
+    /// Binaire interactif à lancer pendant la capture.
+    /// Défaut : `[build].binary`, sinon le premier mot de `[run].command`.
+    #[serde(default)]
+    pub binary: String,
+    /// Arguments passés au binaire de capture (séparés par des espaces).
+    #[serde(default)]
+    pub args: String,
+}
+
 /// Contenu de `0ass.toml`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProjectProfile {
@@ -24,6 +40,8 @@ pub struct ProjectProfile {
     pub profile: PlatformProfiles,
     #[serde(default)]
     pub asm: AsmInfo,
+    #[serde(default)]
+    pub capture: CaptureInfo,
 }
 
 /// Réglages de la génération assembleur.
@@ -291,5 +309,19 @@ test = ["cargo test"]
         // 0.0 désactive explicitement le seuil.
         let off: ProjectProfile = toml::from_str("[asm]\nmin_global_gain_pct = 0.0\n").unwrap();
         assert_eq!(off.asm.min_global_gain_pct, Some(0.0));
+    }
+
+    #[test]
+    fn capture_section_is_read() {
+        let toml = r#"
+[capture]
+build = "cargo build --release --bin app"
+binary = "target/release/app.exe"
+args = "--demo"
+"#;
+        let p: ProjectProfile = toml::from_str(toml).unwrap();
+        assert_eq!(p.capture.build, "cargo build --release --bin app");
+        assert_eq!(p.capture.binary, "target/release/app.exe");
+        assert_eq!(p.capture.args, "--demo");
     }
 }

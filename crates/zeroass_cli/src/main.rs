@@ -196,6 +196,13 @@ runs = 30
 # [bench]
 # command = "cargo bench"
 
+# Capture PGO interactive : binaire à lancer pendant la capture. Utile quand
+# [run] est un workload synthétique et que l'application réelle est un TUI.
+# [capture]
+# build = "cargo build --release"
+# binary = "target/release/mon-app"
+# args = ""
+
 # Génération assembleur : "generic" (portable, défaut) ou "native" (AVX2/FMA,
 # avec détection à l'exécution + repli portable).
 # [asm]
