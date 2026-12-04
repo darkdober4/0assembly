@@ -329,6 +329,12 @@ Deux mécanismes supplémentaires ont été nécessaires :
    `find_seq`, `raw_close`…) sont inlinés puis éliminés. On génère un shim
    `#[no_mangle]` avec leur signature (`build_project_shims`) et on réécrit
    l'appel de l'asm vers ce shim. La vraie fonction reste en Rust.
+3. **ABI `extern "C"` des cibles `*_0ass_asm`** : une cible `<nom>_0ass_asm`
+   est appelée avec l'ABI `extern "C"` de la fonction naked. Son shim doit donc
+   être `extern "C"` : en ABI Rust, les slices étaient mal transmises
+   (`mask_range` recevait `from`/`to` inversés et une slice vide), donc le scan
+   ne masquait plus les commentaires et détectait des `fn` dans les chaînes.
+   Test de régression : `asm_mask_matches_portable_on_tricky_sources`.
 
 ## Ce qui reste à faire
 

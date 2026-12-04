@@ -1294,7 +1294,8 @@ pub fn mask_source_0ass_asm_shim_find_seq(
 #[cfg(target_arch = "x86_64")]
 #[no_mangle]
 #[inline(never)]
-pub fn mask_source_0ass_asm_shim_mask_range(out: &mut [char], from: usize, to: usize) {
+#[allow(improper_ctypes_definitions)]
+pub extern "C" fn mask_source_0ass_asm_shim_mask_range(out: &mut [char], from: usize, to: usize) {
     mask_range(out, from, to)
 }
 #[cfg(target_arch = "x86_64")]
@@ -2052,5 +2053,34 @@ fn real() -> u32 {
         let src = "void f(void) {\n  if (x) { for (;;) {} }\n  while (y) { }\n}\n";
         let found = hits(src, "c");
         assert!(found.iter().all(|h| h.fn_name == "f"), "{found:?}");
+    }
+}
+
+// Régression ABI : l'asm de `mask_source` doit produire exactement le même
+// masquage que le repli portable. Les cibles `*_0ass_asm` sont appelées en
+// `extern "C"` ; un shim en ABI Rust transmettait mal les slices (from/to
+// inversés, slice vide) et le scan ne masquait plus les commentaires.
+#[cfg(all(test, target_arch = "x86_64"))]
+mod asm_mask_regression {
+    use super::*;
+    use crate::lang::by_extension;
+
+    #[test]
+    fn asm_mask_matches_portable_on_tricky_sources() {
+        let lang = by_extension("rs").unwrap();
+        let samples: &[&str] = &[
+            "//! x\nfn f() {}\n",
+            "/* a\n b */ fn g() {}\n",
+            "fn h() { let s = \"fn fake() {}\"; }\n",
+            "fn i() { let s = r#\"fn raw() {}\"#; }\n",
+            "fn j() { let c = '\\''; }\n",
+            "fn k() { let x = 'a'; let y = 1; }\n",
+            include_str!("../../zeroass_engine/src/asmgen/rewrite.rs"),
+        ];
+        for (i, src) in samples.iter().enumerate() {
+            let asm = mask_source(src, lang);
+            let portable = mask_source_portable(src, lang);
+            assert_eq!(asm, portable, "divergence sur l'echantillon {i}");
+        }
     }
 }

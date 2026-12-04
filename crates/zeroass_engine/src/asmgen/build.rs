@@ -450,11 +450,24 @@ fn build_project_shims(
             continue;
         }
         let unsafe_kw = if sig.is_unsafe { "unsafe " } else { "" };
+        // Les appels vers `<nom>_0ass_asm` utilisent l'ABI `extern "C"` de la
+        // fonction naked. Le shim doit avoir la même ABI, sinon les slices et
+        // les arguments sont mal transmis (from/to inversés, slice vide...).
+        let abi_kw = if tail.ends_with("_0ass_asm") {
+            "extern \"C\" "
+        } else {
+            ""
+        };
+        let allow_kw = if tail.ends_with("_0ass_asm") {
+            "#[allow(improper_ctypes_definitions)]\n"
+        } else {
+            ""
+        };
         let rendered = format!(
             "#[cfg(target_arch = \"x86_64\")]\n\
              #[no_mangle]\n\
              #[inline(never)]\n\
-             pub {unsafe_kw}fn {name}({params}){ret} {{\n    {base}({args})\n}}\n",
+             {allow_kw}pub {unsafe_kw}{abi_kw}fn {name}({params}){ret} {{\n    {base}({args})\n}}\n",
             params = sig.params.join(", "),
             ret = sig.ret,
             args = sig.args.join(", "),
