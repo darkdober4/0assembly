@@ -710,10 +710,10 @@ pub fn run_pgo(project: &Path, report_dir: Option<&Path>) -> Result<PgoOutcome> 
     )?;
 
     // 3. Exécution de la charge → .profraw.
-    //    Le profil n'a pas besoin de 10 exécutions : 3 suffisent (la mesure,
-    //    elle, garde `runs`). Le binaire instrumenté étant lent, c'est un gain
-    //    de temps important.
-    let profile_runs = runs.min(3).max(1);
+    //    Une seule exécution suffit à collecter les compteurs du profil (la
+    //    mesure avant/après garde `runs`). Le binaire instrumenté étant lent,
+    //    c'est le minimum possible.
+    let profile_runs = 1usize;
     for i in 0..profile_runs {
         progress(&format!("PGO : exécution {}/{}…", i + 1, profile_runs));
         let file = prof_dir.join("run-%p.profraw");
