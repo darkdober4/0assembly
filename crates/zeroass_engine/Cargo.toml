@@ -11,4 +11,5 @@ zeroass_core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
+memchr.workspace = true
 rustc-demangle = "0.1"

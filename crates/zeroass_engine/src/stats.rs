@@ -56,12 +56,16 @@ pub fn median(values: &[f64]) -> f64 {
         return 0.0;
     }
     let mut v = values.to_vec();
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let mid = v.len() / 2;
-    if v.len().is_multiple_of(2) {
-        (v[mid - 1] + v[mid]) / 2.0
+    let cmp = |a: &f64, b: &f64| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
+    if v.len() % 2 == 1 {
+        // Sélection O(n) au lieu d'un tri O(n log n).
+        let (_, m, _) = v.select_nth_unstable_by(mid, cmp);
+        *m
     } else {
-        v[mid]
+        let (left, m, _) = v.select_nth_unstable_by(mid, cmp);
+        let lmax = left.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        (*m + lmax) / 2.0
     }
 }
 

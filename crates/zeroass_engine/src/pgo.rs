@@ -1197,6 +1197,7 @@ pub fn share_by_function(
 /// Lignes attendues : `  <symbole>, max count = <n>`.
 pub fn parse_share_output(text: &str) -> std::collections::BTreeMap<String, f64> {
     let mut raw: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
+    let mut total = 0.0f64;
     for line in text.lines() {
         let Some((symbol, count)) = line.trim().rsplit_once(", max count = ") else {
             continue;
@@ -1214,10 +1215,10 @@ pub fn parse_share_output(text: &str) -> std::collections::BTreeMap<String, f64>
         // on garde le maximum pour ne pas double-compter.
         let slot = raw.entry(name).or_insert(0.0);
         if count > *slot {
+            total += count - *slot;
             *slot = count;
         }
     }
-    let total: f64 = raw.values().sum();
     if total <= 0.0 {
         return raw;
     }
