@@ -2754,6 +2754,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustc-demangle"
+version = "0.1.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb"
+
+[[package]]
 name = "rustc-hash"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4336,7 +4342,7 @@ dependencies = [
 
 [[package]]
 name = "zeroass_cli"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -4346,7 +4352,7 @@ dependencies = [
 
 [[package]]
 name = "zeroass_core"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "regex",
  "serde",
@@ -4356,9 +4362,10 @@ dependencies = [
 
 [[package]]
 name = "zeroass_engine"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "anyhow",
+ "rustc-demangle",
  "serde",
  "serde_json",
  "zeroass_core",
@@ -4366,7 +4373,7 @@ dependencies = [
 
 [[package]]
 name = "zeroass_gui"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "anyhow",
  "eframe",

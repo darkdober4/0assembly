@@ -479,15 +479,19 @@ pub fn run_pgo_capture(project: &Path, report_dir: Option<&Path>) -> Result<PgoO
     let before = if measure_cmd.is_empty() {
         None
     } else {
+        progress("PGO (capture) : build de référence…");
         build(project, &build_cmd, &with_tc(vec![]))?;
+        progress("PGO (capture) : mesure de référence…");
         Some(runner::measure(&CommandSpec::new(&measure_cmd, project), warmup, runs)?)
     };
 
     // 2. Build instrumenté.
+    progress("PGO (capture) : build instrumenté…");
     let gen_flag = format!("-Cprofile-generate={}", prof_dir.display());
     build(project, &build_cmd, &with_tc(vec![("RUSTFLAGS".to_string(), gen_flag)]))?;
 
     // 3. Capture : on lance le programme pour l'utilisateur.
+    progress("PGO (capture) : à vous — utilisez le programme, puis quittez-le…");
     eprintln!(
         "PGO (capture) : utilisez le programme, puis quittez-le. \
          Le profil de cette session servira à l'optimisation."
@@ -513,6 +517,7 @@ pub fn run_pgo_capture(project: &Path, report_dir: Option<&Path>) -> Result<PgoO
     }
 
     // 4. Fusion du profil.
+    progress("PGO (capture) : fusion du profil…");
     let mut profraw: Vec<PathBuf> = std::fs::read_dir(&prof_dir)?
         .flatten()
         .map(|e| e.path())
@@ -540,6 +545,7 @@ pub fn run_pgo_capture(project: &Path, report_dir: Option<&Path>) -> Result<PgoO
     }
 
     // 5. Rebuild optimisé.
+    progress("PGO (capture) : rebuild optimisé…");
     let use_flag = format!("-Cprofile-use={}", merged.display());
     if let Err(e) = build(project, &build_cmd, &with_tc(vec![("RUSTFLAGS".to_string(), use_flag)])) {
         let _ = std::fs::copy(&backup, &binary);
@@ -564,10 +570,15 @@ pub fn run_pgo_capture(project: &Path, report_dir: Option<&Path>) -> Result<PgoO
     let mut gain = 0.0;
     let mut mad = 0.0;
     let mut mde = 0.0;
+    let mut before_ms = 0.0;
+    let mut after_ms = 0.0;
     let mut significant = false;
     if let Some(before) = before {
+        progress("PGO (capture) : mesure finale…");
         let after = runner::measure(&CommandSpec::new(&measure_cmd, project), warmup, runs)?;
         let cmp = compare(&before, &after);
+        before_ms = cmp.before_ms;
+        after_ms = cmp.after_ms;
         gain = cmp.local_gain_pct;
         mad = cmp.mad_pct;
         mde = cmp.mde_pct;
@@ -615,8 +626,8 @@ pub fn run_pgo_capture(project: &Path, report_dir: Option<&Path>) -> Result<PgoO
     }
 
     Ok(PgoOutcome {
-        before_ms: 0.0,
-        after_ms: 0.0,
+        before_ms,
+        after_ms,
         gain_pct: gain,
         mad_pct: mad,
         mde_pct: mde,
@@ -830,4 +841,218 @@ pub fn run_pgo(project: &Path, report_dir: Option<&Path>) -> Result<PgoOutcome> 
         binary,
         message,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Profilage par compteurs PGO
+// ---------------------------------------------------------------------------
+
+/// Profilage par compteurs PGO : part estimée du runtime par fonction, en %.
+///
+/// Le profil d'instrumentation donne, par symbole, le **compteur de bloc le
+/// plus élevé** (nombre d'exécutions du bloc le plus chaud). C'est une
+/// approximation **mesurée** de la part de runtime : bien meilleure que le
+/// score statique, moins juste qu'un échantillonnage temporel.
+///
+/// Le binaire normal est restauré après la capture (sinon le projet resterait
+/// instrumenté, donc lent).
+pub fn share_by_function(
+    project: &Path,
+    report_dir: Option<&Path>,
+) -> Result<std::collections::BTreeMap<String, f64>> {
+    let profile = ProjectProfile::load_or_default(project);
+    let run_cmd = profile.run.command.trim().to_string();
+    if run_cmd.is_empty() {
+        bail!("profilage : [run].command est vide");
+    }
+    let Some(toolchain) = pgo_toolchain() else {
+        bail!(
+            "profilage : aucune toolchain ne fournit `profiler_builtins`. \
+             Sous Windows, installe {PGO_FALLBACK_TOOLCHAIN}"
+        );
+    };
+    let Some(profdata_tool) = profdata_of(toolchain.as_deref()) else {
+        bail!("profilage : llvm-profdata introuvable (`rustup component add llvm-tools-preview`)");
+    };
+    let build_cmd = if profile.build.command.trim().is_empty() {
+        "cargo build --release".to_string()
+    } else {
+        profile.build.command.clone()
+    };
+    let tc_env: Vec<(String, String)> = match &toolchain {
+        Some(tc) => vec![("RUSTUP_TOOLCHAIN".to_string(), tc.clone())],
+        None => Vec::new(),
+    };
+    let with_tc = |extra: Vec<(String, String)>| -> Vec<(String, String)> {
+        let mut all = tc_env.clone();
+        all.extend(extra);
+        all
+    };
+
+    let work = match report_dir {
+        Some(dir) => dir.join("profile"),
+        None => project.join("target").join("0ass-profile"),
+    };
+    let prof_dir = work.join("profraw");
+    let _ = std::fs::remove_dir_all(&prof_dir);
+    std::fs::create_dir_all(&prof_dir)
+        .with_context(|| format!("création de {}", prof_dir.display()))?;
+
+    // 1. Build instrumenté.
+    progress("Profilage : build instrumenté…");
+    build(
+        project,
+        &build_cmd,
+        &with_tc(vec![(
+            "RUSTFLAGS".to_string(),
+            format!("-Cprofile-generate={}", prof_dir.display()),
+        )]),
+    )?;
+
+    // 2. Exécution de la charge → .profraw.
+    progress("Profilage : exécution de la charge…");
+    let file = prof_dir.join("run-%p.profraw");
+    let (code, text, timed_out) = shell_timeout(
+        &run_cmd,
+        project,
+        &with_tc(vec![(
+            "LLVM_PROFILE_FILE".to_string(),
+            file.to_string_lossy().to_string(),
+        )]),
+        RUN_TIMEOUT_SECS,
+    )?;
+    if timed_out {
+        // Toujours restaurer le binaire, même en cas d'échec.
+        let _ = build(project, &build_cmd, &with_tc(vec![]));
+        bail!(
+            "profilage : la charge [run] ne s'est pas terminée en {RUN_TIMEOUT_SECS} s. \
+             Programme interactif ? Renseigne une commande non interactive dans [run]"
+        );
+    }
+    if code != 0 {
+        let _ = build(project, &build_cmd, &with_tc(vec![]));
+        bail!(
+            "profilage : la charge [run] a échoué (code {code}) :\n{}",
+            tail(&text)
+        );
+    }
+
+    // 3. Restaure un binaire non instrumenté.
+    progress("Profilage : restauration du binaire…");
+    build(project, &build_cmd, &with_tc(vec![]))?;
+
+    // 4. Fusion du profil.
+    let mut profraw: Vec<PathBuf> = std::fs::read_dir(&prof_dir)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().map(|e| e == "profraw").unwrap_or(false))
+        .collect();
+    profraw.sort();
+    if profraw.is_empty() {
+        bail!("profilage : aucun fichier .profraw généré (la charge a-t-elle tourné ?)");
+    }
+    let merged = work.join("merged.profdata");
+    let mut merge = Command::new(&profdata_tool);
+    merge.arg("merge").arg("-o").arg(&merged);
+    for f in &profraw {
+        merge.arg(f);
+    }
+    let out = merge.output().with_context(|| "llvm-profdata introuvable")?;
+    if !out.status.success() {
+        bail!(
+            "profilage : llvm-profdata merge a échoué :\n{}",
+            tail(&String::from_utf8_lossy(&out.stderr))
+        );
+    }
+
+    // 5. Lecture des compteurs par fonction.
+    let out = Command::new(&profdata_tool)
+        .args(["show", "--topn=1000000"])
+        .arg(&merged)
+        .output()
+        .with_context(|| "llvm-profdata show introuvable")?;
+    if !out.status.success() {
+        bail!(
+            "profilage : llvm-profdata show a échoué :\n{}",
+            tail(&String::from_utf8_lossy(&out.stderr))
+        );
+    }
+    Ok(parse_share_output(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Parse la sortie de `llvm-profdata show --topn=N` et normalise en parts (%).
+///
+/// Lignes attendues : `  <symbole>, max count = <n>`.
+pub fn parse_share_output(text: &str) -> std::collections::BTreeMap<String, f64> {
+    let mut raw: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let Some((symbol, count)) = line.trim().rsplit_once(", max count = ") else {
+            continue;
+        };
+        let Ok(count) = count.trim().parse::<f64>() else {
+            continue;
+        };
+        if count <= 0.0 {
+            continue;
+        }
+        let Some(name) = function_name(symbol) else {
+            continue;
+        };
+        // Un même nom peut apparaître dans plusieurs unités de compilation :
+        // on garde le maximum pour ne pas double-compter.
+        let slot = raw.entry(name).or_insert(0.0);
+        if count > *slot {
+            *slot = count;
+        }
+    }
+    let total: f64 = raw.values().sum();
+    if total <= 0.0 {
+        return raw;
+    }
+    raw.into_iter()
+        .map(|(name, count)| (name, count / total * 100.0))
+        .collect()
+}
+
+/// Nom de fonction à partir d'un symbole manglé (`_ZN…` ou `_RN…`).
+fn function_name(symbol: &str) -> Option<String> {
+    // Symbole local : `crate-hash-cgu.0;_RNv…` → garder la partie après `;`.
+    let symbol = symbol.rsplit(';').next().unwrap_or(symbol).trim();
+    let demangled = match rustc_demangle::try_demangle(symbol) {
+        Ok(d) => format!("{d:#}"),
+        Err(_) => symbol.to_string(),
+    };
+    // Retire les génériques puis ne garde que le dernier segment de chemin.
+    let base = demangled.split('<').next().unwrap_or(&demangled);
+    let segment = base.rsplit("::").next().unwrap_or(base).trim();
+    if segment.is_empty() || segment.starts_with("{{") {
+        None
+    } else {
+        Some(segment.to_string())
+    }
+}
+
+#[cfg(test)]
+mod share_tests {
+    use super::*;
+
+    #[test]
+    fn share_output_is_normalized() {
+        let text = "Top 2 functions with the largest internal block counts: \n  \
+                    main.f62895c4d347203b-cgu.0;_RNvCsl8imeE7Hi1r_4main3hot, max count = 1000\n  \
+                    main.f62895c4d347203b-cgu.0;_RNvCsl8imeE7Hi1r_4main4cold, max count = 1\n";
+        let shares = parse_share_output(text);
+        let hot = shares.get("hot").copied().unwrap_or(0.0);
+        let cold = shares.get("cold").copied().unwrap_or(0.0);
+        assert!(hot > 99.0, "part de hot : {hot}");
+        assert!(cold < 1.0, "part de cold : {cold}");
+    }
+
+    #[test]
+    fn share_output_ignores_null_counts() {
+        let text = "  foo, max count = 0\n  bar, max count = 3\n";
+        let shares = parse_share_output(text);
+        assert!(!shares.contains_key("foo"));
+        assert!((shares["bar"] - 100.0).abs() < 1e-6);
+    }
 }
