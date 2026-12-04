@@ -3,9 +3,9 @@ resolver = "2"
 members = ["crates/zeroass_core", "crates/zeroass_engine", "crates/zeroass_cli", "crates/zeroass_gui"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.6.0"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.88"
 license = "MIT"
 description = "0ass — recherche et verification de fonctions convertibles en assembleur"
 

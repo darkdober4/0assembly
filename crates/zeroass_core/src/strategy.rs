@@ -170,8 +170,138 @@ pub static STRATEGIES: &[Strategy] = &[
 ];
 
 /// Recherche une stratégie par identifiant.
+// 0ass : repli portable (corps d'origine, inchangé) — utilisé si le chemin
+// assembleur n'est pas pris (autre architecture, build portable).
+#[cfg(not(target_arch = "x86_64"))]
 pub fn by_id(id: &str) -> Option<&'static Strategy> {
     STRATEGIES.iter().find(|s| s.id == id)
+}
+
+// 0ass : implémentation assembleur (x86_64), générée et mesurée.
+#[cfg(target_arch = "x86_64")]
+#[allow(improper_ctypes_definitions)]
+#[unsafe(naked)]
+extern "C" fn by_id_0ass_asm(id: &str) -> Option<&'static Strategy> {
+    core::arch::naked_asm!(
+        "	movq	(%rcx), %rax",
+        "	movq	8(%rcx), %rcx",
+        "	xorl	%edx, %edx",
+        "	leaq	-10(%rcx), %r8",
+        "	cmpq	$8, %r8",
+        "	ja	_0ass_by_id_0ass_asm_BB322_11",
+        "	leaq	_0ass_by_id_0ass_asm_JTI322_0(%rip), %r9",
+        "	movslq	(%r9,%r8,4), %r8",
+        "	addq	%r9, %r8",
+        "	jmpq	*%r8",
+        "_0ass_by_id_0ass_asm_BB322_4:",
+        "	movabsq	$7308331071578403426, %r8",
+        "	xorq	(%rax), %r8",
+        "	movzwl	8(%rax), %r9d",
+        "	xorq	$29555, %r9",
+        "	movb	$1, %dl",
+        "	orq	%r8, %r9",
+        "	je	_0ass_by_id_0ass_asm_BB322_5",
+        "_0ass_by_id_0ass_asm_BB322_11:",
+        "	cmpq	$15, %rcx",
+        "	je	_0ass_by_id_0ass_asm_BB322_12",
+        "	jmp	_0ass_by_id_0ass_asm_BB322_14",
+        "_0ass_by_id_0ass_asm_BB322_8:",
+        "	movabsq	$8245932997747763571, %rdx",
+        "	xorq	(%rax), %rdx",
+        "	movabsq	$7308324466020478832, %r8",
+        "	xorq	5(%rax), %r8",
+        "	orq	%rdx, %r8",
+        "	je	_0ass_by_id_0ass_asm_BB322_9",
+        "	movabsq	$6874026255023433069, %rdx",
+        "	xorq	(%rax), %rdx",
+        "	movabsq	$8391176327736026482, %r8",
+        "	xorq	5(%rax), %r8",
+        "	orq	%rdx, %r8",
+        "	jne	_0ass_by_id_0ass_asm_BB322_19",
+        "	leaq	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.944+528(%rip), %rax",
+        "	retq",
+        "_0ass_by_id_0ass_asm_BB322_6:",
+        "	movabsq	$8027771216463686753, %rcx",
+        "	xorq	(%rax), %rcx",
+        "	movabsq	$8391166457934734191, %rdx",
+        "	xorq	3(%rax), %rdx",
+        "	orq	%rcx, %rdx",
+        "	jne	_0ass_by_id_0ass_asm_BB322_22",
+        "	leaq	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.944+176(%rip), %rax",
+        "	retq",
+        "_0ass_by_id_0ass_asm_BB322_2:",
+        "	movdqu	(%rax), %xmm0",
+        "	movzwl	16(%rax), %edx",
+        "	movd	%edx, %xmm1",
+        "	pcmpeqb	_0ass_by_id_0ass_asm_CPI322_0(%rip), %xmm0",
+        "	pcmpeqb	_0ass_by_id_0ass_asm_CPI322_1(%rip), %xmm1",
+        "	pand	%xmm0, %xmm1",
+        "	pmovmskb	%xmm1, %edx",
+        "	cmpl	$65535, %edx",
+        "	je	_0ass_by_id_0ass_asm_BB322_3",
+        "	xorl	%edx, %edx",
+        "	cmpq	$15, %rcx",
+        "	jne	_0ass_by_id_0ass_asm_BB322_14",
+        "_0ass_by_id_0ass_asm_BB322_12:",
+        "	movabsq	$7598538395475013225, %r8",
+        "	xorq	(%rax), %r8",
+        "	movabsq	$7236556120497808233, %r9",
+        "	xorq	7(%rax), %r9",
+        "	orq	%r8, %r9",
+        "	je	_0ass_by_id_0ass_asm_BB322_13",
+        "_0ass_by_id_0ass_asm_BB322_14:",
+        "	testb	%dl, %dl",
+        "	je	_0ass_by_id_0ass_asm_BB322_19",
+        "	movabsq	$7596568070318814049, %rdx",
+        "	xorq	(%rax), %rdx",
+        "	movzwl	8(%rax), %r8d",
+        "	xorq	$25966, %r8",
+        "	orq	%rdx, %r8",
+        "	je	_0ass_by_id_0ass_asm_BB322_16",
+        "_0ass_by_id_0ass_asm_BB322_19:",
+        "	cmpq	$9, %rcx",
+        "	jne	_0ass_by_id_0ass_asm_BB322_22",
+        "	movabsq	$7453001534316441454, %rcx",
+        "	xorq	(%rax), %rcx",
+        "	movzbl	8(%rax), %eax",
+        "	xorq	$101, %rax",
+        "	orq	%rcx, %rax",
+        "	je	_0ass_by_id_0ass_asm_BB322_21",
+        "_0ass_by_id_0ass_asm_BB322_22:",
+        "	xorl	%eax, %eax",
+        "	retq",
+        "_0ass_by_id_0ass_asm_BB322_13:",
+        "	leaq	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.944+352(%rip), %rax",
+        "	retq",
+        "_0ass_by_id_0ass_asm_BB322_9:",
+        "	leaq	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.944+264(%rip), %rax",
+        "	retq",
+        "_0ass_by_id_0ass_asm_BB322_5:",
+        "	leaq	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.944+88(%rip), %rax",
+        "	retq",
+        "_0ass_by_id_0ass_asm_BB322_3:",
+        "	leaq	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.944(%rip), %rax",
+        "	retq",
+        "_0ass_by_id_0ass_asm_BB322_21:",
+        "	leaq	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.944+616(%rip), %rax",
+        "	retq",
+        "_0ass_by_id_0ass_asm_BB322_16:",
+        "	leaq	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.944+440(%rip), %rax",
+        "	retq",
+        options(att_syntax),
+    );
+}
+
+// 0ass : données référencées (pool de constantes).
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_CPI322_0:\n	.byte	98\n	.byte	111\n	.byte	117\n	.byte	110\n	.byte	100\n	.byte	115\n	.byte	95\n	.byte	101\n	.byte	108\n	.byte	105\n	.byte	109\n	.byte	105\n	.byte	110\n	.byte	97\n	.byte	116\n	.byte	105\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_CPI322_1:\n	.byte	111\n	.byte	110\n	.byte	0\n	.byte	0\n	.byte	0\n	.byte	0\n	.byte	0\n	.byte	0\n	.byte	0\n	.byte	0\n	.byte	0\n	.byte	0\n	.byte	0\n	.byte	0\n	.byte	0\n	.byte	0\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_JTI322_0:\n	.long	_0ass_by_id_0ass_asm_BB322_4-_0ass_by_id_0ass_asm_JTI322_0\n	.long	_0ass_by_id_0ass_asm_BB322_6-_0ass_by_id_0ass_asm_JTI322_0\n	.long	_0ass_by_id_0ass_asm_BB322_11-_0ass_by_id_0ass_asm_JTI322_0\n	.long	_0ass_by_id_0ass_asm_BB322_8-_0ass_by_id_0ass_asm_JTI322_0\n	.long	_0ass_by_id_0ass_asm_BB322_11-_0ass_by_id_0ass_asm_JTI322_0\n	.long	_0ass_by_id_0ass_asm_BB322_11-_0ass_by_id_0ass_asm_JTI322_0\n	.long	_0ass_by_id_0ass_asm_BB322_11-_0ass_by_id_0ass_asm_JTI322_0\n	.long	_0ass_by_id_0ass_asm_BB322_11-_0ass_by_id_0ass_asm_JTI322_0\n	.long	_0ass_by_id_0ass_asm_BB322_2-_0ass_by_id_0ass_asm_JTI322_0\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.944:\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.912\n	.asciz	\"\\022\\000\\000\\000\\000\\000\\000\"\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.913\n	.asciz	\"\\036\\000\\000\\000\\000\\000\\000\"\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.914\n	.asciz	\"|\\000\\000\\000\\000\\000\\000\"\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.915\n	.asciz	\"\\f\\000\\000\\000\\000\\000\\000\"\n	.quad	8\n	.zero	10\n	.zero	6\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.916\n	.asciz	\"\\n\\000\\000\\000\\000\\000\\000\"\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.917\n	.asciz	\"\\025\\000\\000\\000\\000\\000\\000\"\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.918\n	.asciz	\"\\204\\000\\000\\000\\000\\000\\000\"\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.919\n	.asciz	\"\\f\\000\\000\\000\\000\\000\\000\"\n	.quad	8\n	.zero	10\n	.zero	6\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.920\n	.asciz	\"\\013\\000\\000\\000\\000\\000\\000\"\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.921\n	.asciz	\"\\030\\000\\000\\000\\000\\000\\000\"\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.922\n	.asciz	\"\\\\\\000\\000\\000\\000\\000\\000\"\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.923\n	.asciz	\"\\f\\000\\000\\000\\000\\000\\000\"\n	.quad	8\n	.zero	10\n	.zero	6\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.924\n	.asciz	\"\\r\\000\\000\\000\\000\\000\\000\"\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.925\n	.asciz	\"\\r\\000\\000\\000\\000\\000\\000\"\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.926\n	.asciz	\"\\306\\000\\000\\000\\000\\000\\000\"\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.927\n	.asciz	\"\\016\\000\\000\\000\\000\\000\\000\"\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.745\n	.asciz	\"\\001\\000\\000\\000\\000\\000\\000\\000\\000\"\n	.zero	6\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.928\n	.asciz	\"\\017\\000\\000\\000\\000\\000\\000\"\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.929\n	.asciz	\"\\021\\000\\000\\000\\000\\000\\000\"\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.930\n	.asciz	\"\\327\\000\\000\\000\\000\\000\\000\"\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.931\n	.asciz	\"\\016\\000\\000\\000\\000\\000\\000\"\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.932\n	.ascii	\"\\003\\000\\000\\000\\000\\000\\000\\000\\001\\001\"\n	.zero	6\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.933\n	.asciz	\"\\n\\000\\000\\000\\000\\000\\000\"\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.934\n	.asciz	\"\\017\\000\\000\\000\\000\\000\\000\"\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.935\n	.asciz	\"\\001\\001\\000\\000\\000\\000\\000\"\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.936\n	.asciz	\"\\b\\000\\000\\000\\000\\000\\000\"\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.932\n	.ascii	\"\\003\\000\\000\\000\\000\\000\\000\\000\\002\\001\"\n	.zero	6\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.937\n	.asciz	\"\\r\\000\\000\\000\\000\\000\\000\"\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.938\n	.asciz	\"\\033\\000\\000\\000\\000\\000\\000\"\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.939\n	.asciz	\"\\221\\000\\000\\000\\000\\000\\000\"\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.936\n	.asciz	\"\\b\\000\\000\\000\\000\\000\\000\"\n	.quad	8\n	.zero	10\n	.zero	6\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.940\n	.asciz	\"\\t\\000\\000\\000\\000\\000\\000\"\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.941\n	.asciz	\"\\017\\000\\000\\000\\000\\000\\000\"\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.942\n	.asciz	\"b\\000\\000\\000\\000\\000\\000\"\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.943\n	.asciz	\"\\003\\000\\000\\000\\000\\000\\000\"\n	.quad	8\n	.zero	10\n	.zero	6\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.745:\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.194\n	.asciz	\"\\004\\000\\000\\000\\000\\000\\000\"\n\n	.p2align	3, 0x0\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.912:\n	.ascii	\"bounds_elimination\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.913:\n	.ascii	\"\\303\\211limination des bounds-checks\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.914:\n	.ascii	\"Remplacer l'indexation directe par des it\\303\\251rateurs ou une forme dont le compilateur peut prouver l'absence de v\\303\\251rification.\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.915:\n	.ascii	\"5 % \\342\\200\\223 35 %\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.916:\n	.ascii	\"branchless\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.917:\n	.ascii	\"Code sans branchement\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.918:\n	.ascii	\"Remplacer un if/else par une op\\303\\251ration arithm\\303\\251tique (min/max, s\\303\\251lection inconditionnelle) quand les deux branches sont triviales.\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.919:\n	.ascii	\"2 % \\342\\200\\223 20 %\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.920:\n	.ascii	\"alloc_hoist\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.921:\n	.ascii	\"Hoisting des allocations\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.922:\n	.ascii	\"R\\303\\251utiliser le tampon allou\\303\\251 hors de la boucle au lieu de le recr\\303\\251er \\303\\240 chaque it\\303\\251ration.\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.923:\n	.ascii	\"5 % \\342\\200\\223 40 %\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.924:\n	.ascii	\"simd_portable\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.925:\n	.ascii	\"SIMD portable\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.926:\n	.ascii	\"Vectoriser la boucle via une abstraction SIMD portable (`std::simd` en Rust) : m\\303\\252me source pour x86-64 et aarch64, repli scalaire garanti. La signature de la fonction est conserv\\303\\251e \\303\\240 l'identique.\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.927:\n	.ascii	\"20 % \\342\\200\\223 300 %\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.928:\n	.ascii	\"intrinsics_simd\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.929:\n	.ascii	\"Intrinsiques SIMD\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.930:\n	.ascii	\"Vectorisation explicite par architecture (`core::arch`), avec d\\303\\251tection des capacit\\303\\251s du processeur \\303\\240 l'ex\\303\\251cution et **repli scalaire obligatoire** : sans le jeu d'instructions, le code portable prend le relais.\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.931:\n	.ascii	\"30 % \\342\\200\\223 400 %\"\n\n	.p2align	3, 0x0\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.932:\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.194\n	.asciz	\"\\004\\000\\000\\000\\000\\000\\000\"\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.246\n	.asciz	\"\\001\\000\\000\\000\\000\\000\\000\"\n	.quad	_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.269\n	.asciz	\"\\003\\000\\000\\000\\000\\000\\000\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.933:\n	.ascii	\"asm_inline\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.934:\n	.ascii	\"Assembly inline\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.935:\n	.ascii	\"Bloc `asm!` inline pour une instruction que le compilateur n'exprime pas. R\\303\\251serv\\303\\251 aux cas mesur\\303\\251s. **R\\303\\250gle de compatibilit\\303\\251** : la fonction doit rester callable et correcte sans ce bloc (repli portable obligatoire), et sa signature ne doit pas changer.\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.936:\n	.ascii	\"variable\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.937:\n	.ascii	\"measure_first\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.938:\n	.ascii	\"Mesurer avant de r\\303\\251\\303\\251crire\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.939:\n	.ascii	\"Le signal statique ne suffit pas : un profilage cibl\\303\\251 dira si la                       fonction est r\\303\\251ellement chaude, et quelle partie domine.\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.940:\n	.ascii	\"no_change\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.941:\n	.ascii	\"Ne rien changer\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.942:\n	.ascii	\"Le compilateur produit d\\303\\251j\\303\\240 un code optimal ou le gain potentiel ne justifie pas la maintenance.\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.943:\n	.ascii	\"0 %\"\n\n	.p2align	3, 0x0\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.194:\n	.ascii	\"rust\"\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.246:\n	.byte	99\n\n.section	.rdata,\"dr\"\n_0ass_by_id_0ass_asm_anon.90fd9306a33528eec6166d593960f4a2.269:\n	.ascii	\"cpp\"\n\n.text\n"
+);
+
+// 0ass : wrapper — signature publique inchangée, le reste du programme compile.
+#[cfg(target_arch = "x86_64")]
+pub fn by_id(id: &str) -> Option<&'static Strategy> {
+    by_id_0ass_asm(id)
 }
 
 /// Stratégies applicables à un langage.

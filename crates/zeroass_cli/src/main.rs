@@ -42,6 +42,10 @@ fn main() {
 
 fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(|a| a == "--version" || a == "-V").unwrap_or(false) {
+        println!("0ass {}", zeroass_core::VERSION);
+        return Ok(());
+    }
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
         print!("{USAGE}");
         return Ok(());

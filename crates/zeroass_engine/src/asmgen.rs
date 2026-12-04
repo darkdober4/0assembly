@@ -1519,8 +1519,8 @@ fn generate_asm_via_whole_crate(
     outcome
 }
 
-/// Compile le crate (`--lib`, puis `--bins`) avec `--emit asm` et extrait le
-/// corps du symbole demandé.
+/// Compile chaque cible du crate (`--lib`, puis chaque `--bin`) avec
+/// `--emit asm` et extrait le corps du symbole demandé.
 fn build_crate_and_extract(
     crate_root: &Path,
     symbol: &str,
@@ -1533,8 +1533,8 @@ fn build_crate_and_extract(
         "Compilation du crate pour extraire l'assembleur (cargo rustc --emit asm)...",
     );
     let mut last_err: Option<anyhow::Error> = None;
-    for target in [&["--lib"][..], &["--bins"][..]] {
-        match build_and_extract_once(crate_root, symbol, fn_name, target, strict) {
+    for target in crate_targets(crate_root) {
+        match build_and_extract_once(crate_root, symbol, fn_name, &target, strict) {
             Ok(res) => return Ok(res),
             Err(e) => last_err = Some(e),
         }
@@ -1546,18 +1546,18 @@ fn build_and_extract_once(
     crate_root: &Path,
     symbol: &str,
     fn_name: &str,
-    target: &[&str],
+    target: &[String],
     strict: bool,
 ) -> Result<(String, String, Vec<String>)> {
-    let mut args: Vec<&str> = vec!["rustc"];
-    args.extend_from_slice(target);
-    args.extend_from_slice(&["--release", "--", "--emit", "asm"]);
-    let cpu_flag;
+    let mut args: Vec<String> = vec!["rustc".to_string()];
+    args.extend(target.iter().cloned());
+    for a in ["--release", "--", "--emit", "asm"] {
+        args.push(a.to_string());
+    }
     if let Some(cpu) = asm_target_cpu() {
         if cpu != "generic" {
-            cpu_flag = format!("target-cpu={cpu}");
-            args.push("-C");
-            args.push(&cpu_flag);
+            args.push("-C".to_string());
+            args.push(format!("target-cpu={cpu}"));
         }
     }
 
@@ -2209,17 +2209,70 @@ fn impl_or_trait_spans(src: &str) -> Vec<(usize, usize)> {
     spans
 }
 
-/// Compile le crate en `--emit asm` (`--lib`, puis `--bins`).
+/// Cibles compilables d'un crate, d'après `cargo metadata`.
+///
+/// `--bins` échoue si le crate n'a aucun binaire (« target filter `bins`
+/// specified, but no targets matched »), et `cargo rustc` refuse les arguments
+/// `rustc` s'ils visent plusieurs cibles : on énumère donc précisément
+/// `--lib`, puis `--bin <nom>` pour chaque binaire.
+fn crate_targets(crate_root: &Path) -> Vec<Vec<String>> {
+    let fallback = vec![vec!["--lib".to_string()]];
+    let out = std::process::Command::new("cargo")
+        .args(["metadata", "--format-version", "1", "--no-deps"])
+        .current_dir(crate_root)
+        .output();
+    let Ok(o) = out else { return fallback };
+    if !o.status.success() {
+        return fallback;
+    }
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&o.stdout) else {
+        return fallback;
+    };
+    let manifest = crate_root.join("Cargo.toml");
+    let canon = manifest.canonicalize().unwrap_or(manifest);
+    let mut targets: Vec<Vec<String>> = Vec::new();
+    let mut bins: Vec<Vec<String>> = Vec::new();
+    for p in v["packages"].as_array().into_iter().flatten() {
+        let mp = p["manifest_path"].as_str().unwrap_or("");
+        let same = std::path::Path::new(mp)
+            .canonicalize()
+            .map(|c| c == canon)
+            .unwrap_or(false);
+        if !same {
+            continue;
+        }
+        for t in p["targets"].as_array().into_iter().flatten() {
+            let kinds: Vec<&str> = t["kind"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|k| k.as_str()).collect())
+                .unwrap_or_default();
+            let name = t["name"].as_str().unwrap_or("");
+            if kinds.iter().any(|k| k.starts_with("lib")) {
+                targets.push(vec!["--lib".to_string()]);
+            } else if kinds.iter().any(|k| *k == "bin") && !name.is_empty() {
+                bins.push(vec!["--bin".to_string(), name.to_string()]);
+            }
+        }
+    }
+    targets.extend(bins);
+    if targets.is_empty() {
+        fallback
+    } else {
+        targets
+    }
+}
+
+/// Compile le crate en `--emit asm` (toutes ses cibles, une par une).
 /// En cas d'échec, renvoie la stderr **complète** (diagnostic par localisation).
 fn build_crate_asm(crate_root: &Path) -> Result<(), String> {
     let mut last: Option<String> = None;
-    for target in [&["--lib"][..], &["--bins"][..]] {
-        let mut args: Vec<&str> = vec!["rustc"];
-        args.extend_from_slice(target);
+    for target in crate_targets(crate_root) {
+        let mut args: Vec<String> = vec!["rustc".to_string()];
+        args.extend(target.iter().cloned());
         // Mode « triage » : sans LTO (nettement plus rapide pour balayer tout un
         // projet). Le code extrait reste fidèle au source, mais peut différer du
         // binaire final produit avec LTO.
-        args.extend_from_slice(&[
+        for a in [
             "--release",
             "--config",
             "profile.release.lto=false",
@@ -2228,14 +2281,14 @@ fn build_crate_asm(crate_root: &Path) -> Result<(), String> {
             "asm",
             "-C",
             "debuginfo=0",
-        ]);
+        ] {
+            args.push(a.to_string());
+        }
         // Jeu d'instructions (option `[asm] target_cpu`).
-        let cpu_flag;
         if let Some(cpu) = asm_target_cpu() {
             if cpu != "generic" {
-                cpu_flag = format!("target-cpu={cpu}");
-                args.push("-C");
-                args.push(&cpu_flag);
+                args.push("-C".to_string());
+                args.push(format!("target-cpu={cpu}"));
             }
         }
         let out = std::process::Command::new("cargo")
