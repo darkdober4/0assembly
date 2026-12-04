@@ -750,10 +750,16 @@ pub fn gen_entry(
     Ok(entry)
 }
 
-/// Compile le crate (`cargo build`, profil dev) pour vérifier que le lien passe.
+/// Compile le crate **en linkant réellement** les cibles de test.
+///
+/// `cargo build` ne suffit pas : pour un crate bibliothèque, il produit une
+/// `.rlib` sans édition de liens, donc un symbole manquant (appel externe non
+/// résolu, fonction privée éliminée…) passe inaperçu. `cargo test --no-run`
+/// linke le harness de test (et les binaires), ce qui vérifie vraiment les
+/// références de l'assembleur.
 pub fn verify_link(crate_root: &Path) -> Result<()> {
     let out = std::process::Command::new("cargo")
-        .arg("build")
+        .args(["test", "--no-run"])
         .current_dir(crate_root)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -764,9 +770,9 @@ pub fn verify_link(crate_root: &Path) -> Result<()> {
         return Ok(());
     }
     let err = String::from_utf8_lossy(&out.stderr);
-    let tail: Vec<&str> = err.lines().rev().take(12).collect();
+    let tail: Vec<&str> = err.lines().rev().take(20).collect();
     let tail = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
-    bail!("cargo build :\n{tail}")
+    bail!("cargo test --no-run :\n{tail}")
 }
 
 /// Chemin du fichier source d'un candidat (résolu projet → racine du manifeste).
