@@ -461,9 +461,11 @@ impl eframe::App for App {
         // 3. Barre inférieure : état et progression.
         egui::TopBottomPanel::bottom("bottom").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                if let Some(busy) = &self.busy {
+                if self.busy.is_some() {
                     ui.spinner();
-                    ui.label(busy);
+                    // Afficher le message de progression (et non le libellé
+                    // statique de la tâche).
+                    ui.label(&self.status);
                     ui.separator();
                     ui.add(
                         egui::ProgressBar::new(self.compile_progress)
