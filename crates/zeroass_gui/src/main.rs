@@ -294,6 +294,7 @@ fn status_label(status: Status) -> &'static str {
     match status {
         Status::Review => "à revoir",
         Status::Rejected => "rejeté",
+        Status::Applied => "appliqué",
         Status::Stale => "périmé",
     }
 }
@@ -302,6 +303,7 @@ fn status_color(status: Status) -> egui::Color32 {
     match status {
         Status::Review => egui::Color32::from_rgb(230, 200, 80),
         Status::Rejected => egui::Color32::from_rgb(230, 110, 110),
+        Status::Applied => egui::Color32::from_rgb(120, 200, 120),
         Status::Stale => egui::Color32::from_rgb(160, 160, 160),
     }
 }
@@ -521,7 +523,7 @@ impl eframe::App for App {
                             }
                             ui.label(&c.id);
                             ui.label(&c.file);
-                            ui.colored_label(status_color(c.status), format!("{:?}", c.status));
+                            ui.colored_label(status_color(c.status), status_label(c.status));
                             match self.autonomy.get(&c.id) {
                                 Some(a) if a.autonomous => {
                                     ui.colored_label(

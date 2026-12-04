@@ -17,6 +17,8 @@ pub enum Status {
     Review,
     /// Rejeté (par l'humain ou par la mesure).
     Rejected,
+    /// Conversion appliquée et gain mesuré.
+    Applied,
     /// Mesure obsolète (le code a changé depuis).
     Stale,
 }
@@ -134,7 +136,10 @@ pub struct Measurement {
     /// Gain local mesuré, en pourcentage.
     pub local_gain_pct: f64,
     /// Impact global estimé sur le runtime, en pourcentage.
-    pub global_gain_pct: f64,
+    ///
+    /// `None` quand la part de runtime de la fonction n'est pas connue : on ne
+    /// prétend pas qu'un gain local se traduit tel quel au niveau global.
+    pub global_gain_pct: Option<f64>,
     /// Temps médian avant, en millisecondes.
     pub before_ms: f64,
     /// Temps médian après, en millisecondes.

@@ -79,8 +79,9 @@ pub fn summary(manifest: &Manifest) -> String {
             let global = c
                 .measurement
                 .as_ref()
-                .map(|m| format!("{:+.2} %", m.global_gain_pct))
-                .unwrap_or_else(|| "—".into());
+                .and_then(|m| m.global_gain_pct)
+                .map(|v| format!("{v:+.2} %"))
+                .unwrap_or_else(|| "n/d".into());
             let _ = writeln!(
                 out,
                 "| {} | `{}` | {} | {} | {} | {} | {} | {} | {} |",
@@ -127,11 +128,21 @@ pub fn summary(manifest: &Manifest) -> String {
                     "- **Mesuré** : {:.2} ms → {:.2} ms (**{:+.1} %**), n={}, bruit {:.1} %, MDE {:.1} %",
                     m.before_ms, m.after_ms, m.local_gain_pct, m.n, m.mad_pct, m.mde_pct
                 );
-                let _ = writeln!(
-                    out,
-                    "- **Impact global estimé** : {:+.2} % du runtime",
-                    m.global_gain_pct
-                );
+                match m.global_gain_pct {
+                    Some(g) => {
+                        let _ = writeln!(
+                            out,
+                            "- **Impact global estimé** : {:+.2} % du runtime",
+                            g
+                        );
+                    }
+                    None => {
+                        let _ = writeln!(
+                            out,
+                            "- **Impact global** : non estimé (part runtime inconnue)"
+                        );
+                    }
+                }
                 if !m.regressions.is_empty() {
                     let _ = writeln!(out, "- **Régressions** : {}", m.regressions.join(" · "));
                 }
@@ -234,6 +245,7 @@ fn status_label(status: Status) -> &'static str {
     match status {
         Status::Review => "à revoir",
         Status::Rejected => "rejeté",
+        Status::Applied => "appliqué",
         Status::Stale => "périmé",
     }
 }

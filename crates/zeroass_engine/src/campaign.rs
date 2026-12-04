@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use zeroass_core::manifest::{BenchReport, Candidate, Manifest, ManifestProject, Risk, TargetInfo};
+use zeroass_core::manifest::{
+    BenchReport, Candidate, Manifest, ManifestProject, RejectedCandidate, Risk, TargetInfo,
+};
 use zeroass_core::profile::ProjectProfile;
 use zeroass_core::scan::{self, ScanHit, ScanOptions};
 use zeroass_core::strategy;
@@ -76,7 +78,7 @@ pub fn run(options: &CampaignOptions) -> Result<Campaign> {
     };
     let hits = scan::scan_project(root, &scan_options);
     let total_score: f64 = hits.iter().map(|h| h.score).sum();
-    let candidates = build_candidates(&hits, total_score, root);
+    let (candidates, rejected) = build_candidates(&hits, total_score, root);
 
     // 2. Mesure du banc global (si le projet est mesurable).
     let bench = if options.skip_bench || !profile.is_measurable() {
@@ -107,6 +109,7 @@ pub fn run(options: &CampaignOptions) -> Result<Campaign> {
     let mut manifest = manifest;
     manifest.bench = bench;
     manifest.candidates = candidates;
+    manifest.rejected = rejected;
 
     // 4. Écriture du rapport.
     let report_root = options
@@ -134,14 +137,40 @@ pub fn run(options: &CampaignOptions) -> Result<Campaign> {
 ///
 /// Pré-filtrage : seules les fonctions réécrivables (pures) sont retenues
 /// comme candidats — le moteur d'asm ne peut convertir que ces fonctions.
-fn build_candidates(hits: &[ScanHit], total_score: f64, project_root: &Path) -> Vec<Candidate> {
+/// Les autres sont consignées dans `rejected`, avec leur motif.
+fn build_candidates(
+    hits: &[ScanHit],
+    total_score: f64,
+    project_root: &Path,
+) -> (Vec<Candidate>, Vec<RejectedCandidate>) {
     let mut candidates: Vec<Candidate> = Vec::new();
+    let mut rejected: Vec<RejectedCandidate> = Vec::new();
+    let mut next = 1usize;
     for h in hits {
+        let id = format!("A{next}");
+        next += 1;
         let path = project_root.join(&h.rel_path);
-        let Ok(src) = std::fs::read_to_string(&path) else {
-            continue;
+        let src = match std::fs::read_to_string(&path) {
+            Ok(src) => src,
+            Err(e) => {
+                rejected.push(RejectedCandidate {
+                    id,
+                    file: h.rel_path.clone(),
+                    fn_name: h.fn_name.clone(),
+                    reason: format!("fichier source illisible : {e}"),
+                });
+                continue;
+            }
         };
         if !crate::asmgen::is_rewritable(&h.fn_name, h.start_line, h.end_line, &src) {
+            rejected.push(RejectedCandidate {
+                id,
+                file: h.rel_path.clone(),
+                fn_name: h.fn_name.clone(),
+                reason: "non réécrivable (async/const/générique, fonction de test ou \
+                         signature illisible)"
+                    .into(),
+            });
             continue;
         }
         let (strat, reason) = strategy::propose(&h.metrics, &h.lang);
@@ -157,7 +186,7 @@ fn build_candidates(hits: &[ScanHit], total_score: f64, project_root: &Path) -> 
             }
         };
         candidates.push(Candidate {
-            id: format!("A{}", candidates.len() + 1),
+            id,
             file: h.rel_path.clone(),
             fn_name: h.fn_name.clone(),
             lang: h.lang.clone(),
@@ -191,7 +220,7 @@ fn build_candidates(hits: &[ScanHit], total_score: f64, project_root: &Path) -> 
             confidence: h.confidence,
         });
     }
-    candidates
+    (candidates, rejected)
 }
 
 /// Mesure le banc global du projet.
@@ -359,10 +388,40 @@ mod tests {
                 ..Default::default()
             },
         }];
-        let candidates = build_candidates(&hits, 5.0, &dir);
+        let (candidates, rejected) = build_candidates(&hits, 5.0, &dir);
         assert_eq!(candidates.len(), 1);
+        assert!(rejected.is_empty(), "aucun rejet attendu : {rejected:?}");
         assert_eq!(candidates[0].id, "A1");
         assert_eq!(candidates[0].strategy, "alloc_hoist");
         assert!(candidates[0].risk.review_required);
+    }
+
+    #[test]
+    fn non_rewritable_hits_are_recorded_as_rejected() {
+        let dir = std::env::temp_dir().join(format!("0ass-rej-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "pub async fn f() {}\n").unwrap();
+        let hits = vec![ScanHit {
+            rel_path: "src/a.rs".into(),
+            lang: "rust".into(),
+            fn_name: "f".into(),
+            start_line: 1,
+            end_line: 1,
+            lines: 1,
+            score: 5.0,
+            confidence: zeroass_core::scan::Confidence::Medium,
+            signals: vec!["boucle x1".into()],
+            metrics: zeroass_core::scan::SignalMetrics {
+                loops: 1,
+                ..Default::default()
+            },
+        }];
+        let (candidates, rejected) = build_candidates(&hits, 5.0, &dir);
+        assert!(candidates.is_empty());
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].id, "A1");
+        assert_eq!(rejected[0].fn_name, "f");
+        assert!(rejected[0].reason.contains("non réécrivable"));
     }
 }
