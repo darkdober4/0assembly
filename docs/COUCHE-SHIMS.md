@@ -1,8 +1,8 @@
 # Couche de shims — convertir les appels externes d'une fonction en assembleur
 
-> Statut : **conversion opérationnelle** — link + exécution, tests OK.
-> `extract_type_defs` s'exécute en assembleur ; les appels externes passent par
-> la couche de shims. Le code est commité dans `extract.rs`.
+> Statut : **conversion opérationnelle et automatisée** — `0ass` réécrit la
+> source, génère les shims et vérifie le lien. 46 tests passent (debug, release,
+> workspace). `extract_type_defs` s'exécute en assembleur.
 
 ## Objectif
 
@@ -68,6 +68,25 @@ Règles :
 
 Pourquoi ça marche : le shim est compilé **dans le crate final**, donc son
 symbole existe toujours ; il peut appeler std, qui sera lié normalement.
+
+## Automatisation dans 0ass
+
+La couche n'est plus appliquée à la main :
+
+1. **Plage corrigée** : `normalize_source` perdait le texte entre `fn foo` et
+   `fn foo_in_dir` (nom préfixe). C'était la vraie cause de l'accolade
+   orpheline, pas `rewrite_all`. Test de régression ajouté.
+2. **Code mort exclu** : `gather_local_closure` marque chaque corps de
+   référence avec `# 0ass:closure` ; `build_replacement` ne garde que le corps
+   principal (les ajouts n'ont pas de label, donc ne se lient pas).
+3. **Shims générés** : `build_replacement` reconnaît les symboles std/alloc,
+   réécrit les `callq` vers des shims **uniques** (`<symbole>_shim_<kind>`) et
+   émet leur source. Plus de collision entre deux fonctions converties.
+4. **Lien vérifié** : `apply_to_source` écrit la source puis `verify_link` ;
+   en cas d'échec, la source d'origine est restaurée.
+
+Réglage requis : `[asm] keep_fallback = true` dans `0ass.toml` (accepte les
+appels externes et active la génération des shims).
 
 ## État des symboles
 
@@ -260,24 +279,23 @@ pub unsafe fn shim_do_reserve_and_handle(
    asm/extract_type_defs_x86_64_notes.txt
    ```
 
-4. Dans `extract.rs`, remplacer exactement les lignes de la fonction
-   (389–442, le `}` final est en 442) par le contenu de
-   `_replacement.rs` (généré avec `keep_fallback = true`, il contient
-   `extract_type_defs_portable`).
+4. Appliquer la conversion automatique (API) :
 
-   > Attention : `rewrite_all` de 0ass a un bug de plage ici (fin de
-   > `extract_type_defs_in_dir` orpheline). L'insertion manuelle contourne.
+   ```rust
+   asmgen::apply_to_source(project, report, "A1")?;
+   ```
 
-5. Réécrire les `call` de l'asm vers les noms de shims (voir tableau +
-   symboles manglés ci-dessous), et ajouter les shims au fichier.
+   `0ass` réécrit la source (repli + `naked_asm!` + wrapper + shims),
+   supprime le code mort de référence et vérifie le lien. En cas d'échec du
+   lien, la source d'origine est restaurée.
 
-6. Compiler/tester :
+5. Compiler/tester :
 
    ```bash
    cargo test -p zeroass_engine --release
    ```
 
-## Symboles manglés (à réécrire dans l'asm)
+## Symboles manglés reconnus automatiquement
 
 ```text
 _RNvXss_NtNtCshMZDxP1FGp6_4core3str4iterNtB5_5LinesNtNtNtNtB9_4iter6traits8iterator8Iterator4next
@@ -296,21 +314,22 @@ _RNvMs8_NtCs7O965yhFJjN_5alloc7raw_vecNtB5_11RawVecInner11finish_growCskTRZ5fSbM
   `ptr` à 8 (et non l'inverse). La politique de croissance reproduit
   `grow_amortized` : `max(cap * 2, len + additional, min_non_zero_cap(size))`.
 - [x] **Tests** : `cargo test -p zeroass_engine` (debug), `--release`, et
-  `cargo test --workspace` passent (41 tests unitaires).
-- [ ] **Rendre la découpe du code mort automatique** : aujourd'hui
-  `extract.rs` est généré puis tronqué au dernier bloc `BB6` par un script
-  externe. Il faudrait que 0ass n'inclue pas les fonctions voisines
-  (`do_reserve_and_handle`, `finish_grow`, `Lines::next`…) dans l'extraction.
-- [ ] **Corriger `rewrite_all`** (0ass) : la plage laisse une fin de fonction
-  orpheline (`}` en trop) quand on convertit cette fonction. Trouver le
-  décalage `start`/`end` ou l'entrée récursive fautive.
+  `cargo test --workspace` passent (46 tests unitaires).
+- [x] **Découpe du code mort automatique** : marqueur `# 0ass:closure` +
+  troncature dans `build_replacement`.
+- [x] **Corriger la plage de réécriture** : bug de `normalize_source` sur les
+  noms préfixes (`foo` / `foo_in_dir`), corrigé avec test de régression.
+- [x] **Générer et réécrire les shims automatiquement** dans
+  `build_replacement`, avec des noms uniques par fonction.
 - [ ] **Sortir les shims dans un module dédié** (`asmgen/shims.rs`) plutôt que
   de les coller dans `extract.rs`, et documenter la dépendance au toolchain.
+- [ ] **Étendre la reconnaissance** : types de `drop_glue` et monomorphisations
+  autres que `Vec<String>` / `Vec<&str>` ; aujourd'hui un symbole inconnu reste
+  tel quel et le lien tranche (source restaurée en cas d'échec).
 - [ ] **Décider** : garder `keep_fallback = true` + shims, ou refactorer
   `extract_type_defs` en cœur autonome (sans `Vec`/`String`/`lines`) pour
   supprimer tous les shims.
-- [ ] Nettoyer `%TEMP%\0ass-a1-fresh`, `%TEMP%\0ass-rawvec` et les exemples
-  temporaires (`export_one.rs`, `apply_one.rs`), déjà supprimés du dépôt.
+- [ ] Nettoyer `%TEMP%\0ass-a1-fresh` et `%TEMP%\0ass-rawvec`.
 
 ## Risques
 

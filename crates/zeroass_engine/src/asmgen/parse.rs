@@ -194,7 +194,11 @@ pub fn normalize_source(src: &str, base_name: &str) -> String {
                 }
                 i = j;
             } else {
-                out.push_str(&needle);
+                // Identifiant plus long (`foo` vs `foo_in_dir`) : ne pas le
+                // renommer, mais **conserver tout le texte** jusqu'à la fin du
+                // motif. Sans `src[i..abs]`, on perdait le corps de la fonction
+                // précédente (d'où l'accolade orpheline lors de la conversion).
+                out.push_str(&src[i..abs + needle.len()]);
                 i = abs + needle.len();
             }
         } else {
@@ -551,4 +555,28 @@ pub fn impl_or_trait_spans(src: &str) -> Vec<(usize, usize)> {
         }
     }
     spans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_source_preserves_text_before_longer_name() {
+        let src = "fn foo() { let a = 1; }\n\nfn foo_in_dir() { let b = 2; }\n";
+        let out = normalize_source(src, "foo");
+        assert!(
+            out.contains("let a = 1;"),
+            "le corps de `foo` a ete perdu :\n{out}"
+        );
+        assert!(
+            out.contains("fn foo_in_dir"),
+            "la fonction suivante a ete perdue :\n{out}"
+        );
+        assert_eq!(
+            out.matches('\n').count(),
+            src.matches('\n').count(),
+            "le nombre de lignes doit rester inchange :\n{out}"
+        );
+    }
 }

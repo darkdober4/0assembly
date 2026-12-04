@@ -109,6 +109,12 @@ impl<'a> AsmIndex<'a> {
     }
 }
 
+/// Marqueur inséré devant chaque corps de fonction ajouté par
+/// `gather_local_closure`. Il sert de frontière : le remplacement
+/// (`build_replacement`) ne garde que le corps principal, car ces ajouts sont
+/// des références (leurs appels ne sont pas réécrits vers un label local).
+pub const CLOSURE_MARKER: &str = "# 0ass:closure";
+
 /// Assemble le corps et, transitivement, les définitions des symboles appelés
 /// qui existent dans **n'importe quelle** unité `.s` du crate
 /// (monomorphisations, drop glue, closures…). Renvoie le code réuni et la liste
@@ -140,6 +146,8 @@ pub fn gather_local_closure(index: &AsmIndex, body: &str) -> (String, Vec<String
                 queue.push(t);
             }
         }
+        code.push('\n');
+        code.push_str(CLOSURE_MARKER);
         code.push('\n');
         code.push_str(&b);
     }
@@ -534,7 +542,7 @@ extern "C" fn extract_type_defs_0ass_asm(src: &str, names: &[String]) -> String 
         "	movw	$0, 312(%rsp)",
         "_0ass_extract_type_defs_0ass_asm_tmp0:",
         "	leaq	248(%rsp), %rcx",
-        "	callq	shim_lines_next",
+        "	callq	extract_type_defs_0ass_asm_shim_lines_next",
         "_0ass_extract_type_defs_0ass_asm_tmp1:",
         "	movq	%rax, %rbx",
         "	testq	%rax, %rax",
@@ -565,7 +573,7 @@ extern "C" fn extract_type_defs_0ass_asm(src: &str, names: &[String]) -> String 
         "	movaps	%xmm0, 144(%rsp)",
         "_0ass_extract_type_defs_0ass_asm_tmp2:",
         "	leaq	144(%rsp), %rcx",
-        "	callq	shim_lines_next",
+        "	callq	extract_type_defs_0ass_asm_shim_lines_next",
         "_0ass_extract_type_defs_0ass_asm_tmp3:",
         "	movq	%rax, %rbx",
         "	testq	%rax, %rax",
@@ -588,7 +596,7 @@ extern "C" fn extract_type_defs_0ass_asm(src: &str, names: &[String]) -> String 
         "	movl	$8, %r9d",
         "	movq	%r15, %rcx",
         "	movq	%r13, %rdx",
-        "	callq	shim_do_reserve_and_handle",
+        "	callq	extract_type_defs_0ass_asm_shim_reserve_and_handle",
         "_0ass_extract_type_defs_0ass_asm_tmp6:",
         "	movq	80(%rsp), %r13",
         "	movq	88(%rsp), %rax",
@@ -604,7 +612,7 @@ extern "C" fn extract_type_defs_0ass_asm(src: &str, names: &[String]) -> String 
         "	movq	%rbp, 96(%rsp)",
         "_0ass_extract_type_defs_0ass_asm_tmp7:",
         "	movq	%r12, %rcx",
-        "	callq	shim_lines_next",
+        "	callq	extract_type_defs_0ass_asm_shim_lines_next",
         "_0ass_extract_type_defs_0ass_asm_tmp8:",
         "	movq	%rax, %rbx",
         "	movq	%rdx, %r14",
@@ -923,7 +931,7 @@ extern "C" fn extract_type_defs_0ass_asm(src: &str, names: &[String]) -> String 
         "	movq	$0, 296(%rsp)",
         "	movw	$1, 304(%rsp)",
         "	movq	%r13, %rcx",
-        "	callq	shim_split_next",
+        "	callq	extract_type_defs_0ass_asm_shim_split_next",
         "	testq	%rax, %rax",
         "	je	_0ass_extract_type_defs_0ass_asm_BB6_256",
         "	movq	%rax, %rdi",
@@ -946,7 +954,7 @@ extern "C" fn extract_type_defs_0ass_asm(src: &str, names: &[String]) -> String 
         "	movaps	%xmm1, 160(%rsp)",
         "	movaps	%xmm0, 144(%rsp)",
         "	leaq	144(%rsp), %rcx",
-        "	callq	shim_split_next",
+        "	callq	extract_type_defs_0ass_asm_shim_split_next",
         "	movl	$1, %r14d",
         "	testq	%rax, %rax",
         "	je	_0ass_extract_type_defs_0ass_asm_BB6_94",
@@ -1440,7 +1448,7 @@ extern "C" fn extract_type_defs_0ass_asm(src: &str, names: &[String]) -> String 
         "	leaq	144(%rsp), %rcx",
         "	movq	%r15, %rdx",
         "	movq	%rdi, %r8",
-        "	callq	shim_do_reserve_and_handle",
+        "	callq	extract_type_defs_0ass_asm_shim_reserve_and_handle",
         "_0ass_extract_type_defs_0ass_asm_tmp19:",
         "	movq	160(%rsp), %r15",
         "	jmp	_0ass_extract_type_defs_0ass_asm_BB6_196",
@@ -1459,7 +1467,7 @@ extern "C" fn extract_type_defs_0ass_asm(src: &str, names: &[String]) -> String 
         "	movl	$1, %r9d",
         "	leaq	144(%rsp), %rcx",
         "	movq	%r15, %rdx",
-        "	callq	shim_do_reserve_and_handle",
+        "	callq	extract_type_defs_0ass_asm_shim_reserve_and_handle",
         "_0ass_extract_type_defs_0ass_asm_tmp17:",
         "	movq	152(%rsp), %rdx",
         "	jmp	_0ass_extract_type_defs_0ass_asm_BB6_192",
@@ -1638,7 +1646,7 @@ extern "C" fn extract_type_defs_0ass_asm(src: &str, names: &[String]) -> String 
         "	leaq	104(%rsp), %rcx",
         "	movq	%r10, %rdx",
         "	movq	%rdi, %r8",
-        "	callq	shim_do_reserve_and_handle",
+        "	callq	extract_type_defs_0ass_asm_shim_reserve_and_handle",
         "_0ass_extract_type_defs_0ass_asm_tmp24:",
         "	movq	120(%rsp), %r10",
         "	movq	72(%rsp), %r15",
@@ -1650,7 +1658,7 @@ extern "C" fn extract_type_defs_0ass_asm(src: &str, names: &[String]) -> String 
         "	movl	$1, %r9d",
         "	leaq	104(%rsp), %rcx",
         "	movq	%r10, %rdx",
-        "	callq	shim_do_reserve_and_handle",
+        "	callq	extract_type_defs_0ass_asm_shim_reserve_and_handle",
         "_0ass_extract_type_defs_0ass_asm_tmp22:",
         "	movq	120(%rsp), %r10",
         "	jmp	_0ass_extract_type_defs_0ass_asm_BB6_216",
@@ -1773,7 +1781,7 @@ extern "C" fn extract_type_defs_0ass_asm(src: &str, names: &[String]) -> String 
         "	movl	$64, %edx",
         "	movl	$8, %r8d",
         "	callq	_RNvCs5WqGp7zLRnA_7___rustc14___rust_dealloc",
-        "	callq	shim_panic_cannot_unwind",
+        "	callq	extract_type_defs_0ass_asm_shim_panic_cannot_unwind",
         "	ud2",
         "_0ass_extract_type_defs_0ass_asm_BB6_87:",
         "_0ass_extract_type_defs_0ass_asm_tmp34:",
@@ -1781,21 +1789,21 @@ extern "C" fn extract_type_defs_0ass_asm(src: &str, names: &[String]) -> String 
         "	jmp	_0ass_extract_type_defs_0ass_asm_BB6_145",
         "_0ass_extract_type_defs_0ass_asm_BB6_5:",
         "_0ass_extract_type_defs_0ass_asm_tmp12:",
-        "	callq	shim_panic_cannot_unwind",
+        "	callq	extract_type_defs_0ass_asm_shim_panic_cannot_unwind",
         "	ud2",
         "_0ass_extract_type_defs_0ass_asm_BB6_22:",
         "_0ass_extract_type_defs_0ass_asm_tmp9:",
         "	movq	80(%rsp), %rdx",
         "	testq	%rdx, %rdx",
         "	jne	_0ass_extract_type_defs_0ass_asm_BB6_23",
-        "	callq	shim_panic_cannot_unwind",
+        "	callq	extract_type_defs_0ass_asm_shim_panic_cannot_unwind",
         "	ud2",
         "_0ass_extract_type_defs_0ass_asm_BB6_23:",
         "	movq	88(%rsp), %rcx",
         "	shlq	$4, %rdx",
         "	movl	$8, %r8d",
         "	callq	_RNvCs5WqGp7zLRnA_7___rustc14___rust_dealloc",
-        "	callq	shim_panic_cannot_unwind",
+        "	callq	extract_type_defs_0ass_asm_shim_panic_cannot_unwind",
         "	ud2",
         "_0ass_extract_type_defs_0ass_asm_BB6_147:",
         "_0ass_extract_type_defs_0ass_asm_tmp31:",
@@ -1816,7 +1824,7 @@ extern "C" fn extract_type_defs_0ass_asm(src: &str, names: &[String]) -> String 
         "	callq	_RNvCs5WqGp7zLRnA_7___rustc14___rust_dealloc",
         "_0ass_extract_type_defs_0ass_asm_BB6_145:",
         "	leaq	80(%rsp), %rcx",
-        "	callq	shim_drop_vec_string",
+        "	callq	extract_type_defs_0ass_asm_shim_drop_vec_string",
         "	movq	104(%rsp), %rdx",
         "	testq	%rdx, %rdx",
         "	je	_0ass_extract_type_defs_0ass_asm_BB6_146",
@@ -1826,8 +1834,8 @@ extern "C" fn extract_type_defs_0ass_asm(src: &str, names: &[String]) -> String 
         "_0ass_extract_type_defs_0ass_asm_BB6_146:",
         "	movq	232(%rsp), %rcx",
         "	movq	%r12, %rdx",
-        "	callq	shim_drop_vec_str",
-        "	callq	shim_panic_cannot_unwind",
+        "	callq	extract_type_defs_0ass_asm_shim_drop_vec_str",
+        "	callq	extract_type_defs_0ass_asm_shim_panic_cannot_unwind",
         "	ud2",
         options(att_syntax),
     );
@@ -1843,6 +1851,106 @@ pub fn extract_type_defs(src: &str, names: &[String]) -> String {
     }
 }
 
+// 0ass : couche de shims pour les appels externes de l'assembleur.
+// Chaque shim est un point d'entrée stable qui retranscrit l'appel std.
+
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+#[inline(never)]
+pub unsafe fn extract_type_defs_0ass_asm_shim_drop_vec_str(p: *mut std::vec::Vec<&str>) {
+    core::ptr::drop_in_place(p);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+#[inline(never)]
+pub unsafe fn extract_type_defs_0ass_asm_shim_drop_vec_string(
+    p: *mut std::vec::Vec<std::string::String>,
+) {
+    core::ptr::drop_in_place(p);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+#[inline(never)]
+pub fn extract_type_defs_0ass_asm_shim_lines_next<'a>(
+    lines: &mut core::str::Lines<'a>,
+) -> Option<&'a str> {
+    lines.next()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+#[inline(never)]
+pub fn extract_type_defs_0ass_asm_shim_panic_cannot_unwind() -> ! {
+    std::process::abort()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+#[inline(never)]
+pub unsafe fn extract_type_defs_0ass_asm_shim_reserve_and_handle(
+    slf: *mut u8,
+    len: usize,
+    additional: usize,
+    elem: core::alloc::Layout,
+) {
+    let size = elem.size();
+    let align = elem.align();
+    if size == 0 {
+        return;
+    }
+    // RawVecInner<Global> : cap à l'offset 0, ptr à l'offset 8 (champs
+    // réordonnés par rustc ; ne pas inverser).
+    let cap_ptr = slf as *mut usize;
+    let ptr_ptr = slf.add(8) as *mut *mut u8;
+    let old_cap = *cap_ptr;
+    let old_ptr = *ptr_ptr;
+    let required = len
+        .checked_add(additional)
+        .expect("0ass: capacity overflow");
+    let doubled = old_cap.saturating_mul(2);
+    let mut new_cap = core::cmp::max(doubled, required);
+    let min_cap = if size == 1 {
+        8
+    } else if size <= 1024 {
+        4
+    } else {
+        1
+    };
+    new_cap = core::cmp::max(new_cap, min_cap);
+    let new_size = new_cap
+        .checked_mul(size)
+        .filter(|&n| n <= isize::MAX as usize)
+        .expect("0ass: capacity overflow");
+    let new_ptr = if old_cap == 0 {
+        std::alloc::alloc(core::alloc::Layout::from_size_align_unchecked(
+            new_size, align,
+        ))
+    } else {
+        std::alloc::realloc(
+            old_ptr,
+            core::alloc::Layout::from_size_align_unchecked(old_cap * size, align),
+            new_size,
+        )
+    };
+    if new_ptr.is_null() {
+        std::alloc::handle_alloc_error(core::alloc::Layout::from_size_align_unchecked(
+            new_size, align,
+        ));
+    }
+    *ptr_ptr = new_ptr;
+    *cap_ptr = new_cap;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+#[inline(never)]
+pub fn extract_type_defs_0ass_asm_shim_split_next<'a>(
+    it: &mut core::str::SplitWhitespace<'a>,
+) -> Option<&'a str> {
+    it.next()
+}
 
 /// Extrait les définitions pour `seeds`, puis **récursivement** celles des types
 /// référencés par ces définitions (ex. `SearchOutcome` contient `Vec<Hit>` →
@@ -2080,131 +2188,4 @@ pub fn extract_symbol_from_asm(asm: &str, symbol: &str) -> Option<String> {
     } else {
         Some(out.join("\n"))
     }
-}
-
-
-
-// ---------------------------------------------------------------------------
-// 0ass : shims de compatibilité pour les appels externes de l'assembleur.
-//
-// Principe : l'asm appelle des symboles std/alloc manglés qui peuvent
-// disparaître (inlining, monomorphisation, élagage). Chaque shim est un point
-// d'entrée stable (#[no_mangle], #[inline(never)]) avec la même signature, qui
-// retranscrit l'appel vers l'implémentation réelle.
-//
-// ABI constatée pour RawVecInner<Global> dans ce build (rustc 1.100,
-// x86_64-pc-windows-gnu) : cap à l'offset 0, ptr à l'offset 8.
-// ---------------------------------------------------------------------------
-
-#[no_mangle]
-#[inline(never)]
-pub fn shim_lines_next<'a>(lines: &mut core::str::Lines<'a>) -> Option<&'a str> {
-    lines.next()
-}
-
-#[no_mangle]
-#[inline(never)]
-pub fn shim_split_next<'a>(it: &mut core::str::SplitWhitespace<'a>) -> Option<&'a str> {
-    it.next()
-}
-
-#[no_mangle]
-#[inline(never)]
-pub fn shim_memchr_aligned(needle: u8, haystack: &[u8]) -> Option<usize> {
-    haystack.iter().position(|&b| b == needle)
-}
-
-#[no_mangle]
-#[inline(never)]
-pub fn shim_panic_cannot_unwind() -> ! {
-    std::process::abort()
-}
-
-#[no_mangle]
-#[inline(never)]
-pub unsafe fn shim_drop_vec_string(p: *mut Vec<String>) {
-    core::ptr::drop_in_place(p);
-}
-
-#[no_mangle]
-#[inline(never)]
-pub unsafe fn shim_drop_vec_str(p: *mut Vec<&str>) {
-    core::ptr::drop_in_place(p);
-}
-
-/// Équivalent de `RawVecInner::grow_amortized` + `handle_error`.
-///
-/// L'asm passe `slf` = pointeur vers RawVecInner, `len`, `additional` et le
-/// `Layout` de l'élément. On reproduit la politique de croissance de la std :
-/// `cap = max(cap * 2, len + additional, min_non_zero_cap(size))`.
-#[no_mangle]
-#[inline(never)]
-pub unsafe fn shim_do_reserve_and_handle(
-    slf: *mut u8,
-    len: usize,
-    additional: usize,
-    elem: core::alloc::Layout,
-) {
-    let size = elem.size();
-    let align = elem.align();
-
-    // ZST : la capacité vaut usize::MAX, on ne devrait jamais arriver ici.
-    if size == 0 {
-        return;
-    }
-
-    let cap_ptr = slf as *mut usize;
-    let ptr_ptr = slf.add(8) as *mut *mut u8;
-    let old_cap = *cap_ptr;
-    let old_ptr = *ptr_ptr;
-
-    let required = match len.checked_add(additional) {
-        Some(v) => v,
-        None => capacity_overflow(),
-    };
-    let doubled = old_cap.saturating_mul(2);
-    let mut new_cap = if doubled > required { doubled } else { required };
-    let min_cap = if size == 1 {
-        8
-    } else if size <= 1024 {
-        4
-    } else {
-        1
-    };
-    if min_cap > new_cap {
-        new_cap = min_cap;
-    }
-    if new_cap > (isize::MAX as usize) {
-        capacity_overflow();
-    }
-    let new_size = match new_cap.checked_mul(size) {
-        Some(v) if v <= isize::MAX as usize => v,
-        _ => capacity_overflow(),
-    };
-
-    let new_ptr = if old_cap == 0 {
-        let layout = core::alloc::Layout::from_size_align_unchecked(new_size, align);
-        std::alloc::alloc(layout)
-    } else {
-        let old_size = match old_cap.checked_mul(size) {
-            Some(v) => v,
-            None => capacity_overflow(),
-        };
-        let old_layout = core::alloc::Layout::from_size_align_unchecked(old_size, align);
-        std::alloc::realloc(old_ptr, old_layout, new_size)
-    };
-
-    if new_ptr.is_null() {
-        std::alloc::handle_alloc_error(core::alloc::Layout::from_size_align_unchecked(
-            new_size, align,
-        ));
-    }
-
-    *ptr_ptr = new_ptr;
-    *cap_ptr = new_cap;
-}
-
-#[cold]
-fn capacity_overflow() -> ! {
-    panic!("capacity overflow")
 }

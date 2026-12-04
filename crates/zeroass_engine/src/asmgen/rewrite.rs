@@ -1,6 +1,6 @@
 //! Réécriture de la source : repli portable, `naked_asm!`, wrapper.
 
-use super::extract::{asm_string_block, prefix_labels};
+use super::extract::{asm_string_block, call_targets, prefix_labels, CLOSURE_MARKER};
 use super::parse::line_start;
 use super::{GenConfig, GenFn};
 
@@ -36,6 +36,189 @@ pub fn naked_asm_block(body: &str, symbol: &str) -> String {
     out
 }
 
+/// Reconnaît un symbole std/alloc shimmable d'après son nom manglé.
+///
+/// Le mangling change avec le toolchain, mais les composants de chemin
+/// (`5Lines`, `9drop_glue`, `RawVecInner`…) sont stables : on filtre par
+/// sous-chaînes plutôt que par nom complet.
+fn shim_kind(sym: &str) -> Option<&'static str> {
+    if sym.contains("5Lines") && sym.contains("Iterator4next") {
+        Some("lines_next")
+    } else if sym.contains("15SplitWhitespace") && sym.contains("Iterator4next") {
+        Some("split_next")
+    } else if sym.contains("5slice6memchr14memchr_aligned") {
+        Some("memchr_aligned")
+    } else if sym.contains("9panicking19panic_cannot_unwind") {
+        Some("panic_cannot_unwind")
+    } else if sym.contains("9drop_glue")
+        && sym.contains("3vec3Vec")
+        && sym.contains("6string6String")
+    {
+        Some("drop_vec_string")
+    } else if sym.contains("9drop_glue") && sym.contains("3vec3VecReE") {
+        Some("drop_vec_str")
+    } else if sym.contains("RawVecInner") && sym.contains("7reserve21do_reserve_and_handle") {
+        Some("reserve_and_handle")
+    } else {
+        None
+    }
+}
+
+/// Source Rust d'un shim, avec `__SHIM_NAME__` comme nom unique.
+fn shim_def(kind: &str, name: &str) -> String {
+    let tmpl = match kind {
+        "lines_next" => {
+            r#"#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+#[inline(never)]
+pub fn __SHIM_NAME__<'a>(
+    lines: &mut core::str::Lines<'a>,
+) -> Option<&'a str> {
+    lines.next()
+}
+"#
+        }
+        "split_next" => {
+            r#"#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+#[inline(never)]
+pub fn __SHIM_NAME__<'a>(
+    it: &mut core::str::SplitWhitespace<'a>,
+) -> Option<&'a str> {
+    it.next()
+}
+"#
+        }
+        "memchr_aligned" => {
+            r#"#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+#[inline(never)]
+pub fn __SHIM_NAME__(
+    needle: u8,
+    haystack: &[u8],
+) -> Option<usize> {
+    haystack.iter().position(|&b| b == needle)
+}
+"#
+        }
+        "panic_cannot_unwind" => {
+            r#"#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+#[inline(never)]
+pub fn __SHIM_NAME__() -> ! {
+    std::process::abort()
+}
+"#
+        }
+        "drop_vec_string" => {
+            r#"#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+#[inline(never)]
+pub unsafe fn __SHIM_NAME__(
+    p: *mut std::vec::Vec<std::string::String>,
+) {
+    core::ptr::drop_in_place(p);
+}
+"#
+        }
+        "drop_vec_str" => {
+            r#"#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+#[inline(never)]
+pub unsafe fn __SHIM_NAME__(
+    p: *mut std::vec::Vec<&str>,
+) {
+    core::ptr::drop_in_place(p);
+}
+"#
+        }
+        "reserve_and_handle" => {
+            r#"#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+#[inline(never)]
+pub unsafe fn __SHIM_NAME__(
+    slf: *mut u8,
+    len: usize,
+    additional: usize,
+    elem: core::alloc::Layout,
+) {
+    let size = elem.size();
+    let align = elem.align();
+    if size == 0 {
+        return;
+    }
+    // RawVecInner<Global> : cap à l'offset 0, ptr à l'offset 8 (champs
+    // réordonnés par rustc ; ne pas inverser).
+    let cap_ptr = slf as *mut usize;
+    let ptr_ptr = slf.add(8) as *mut *mut u8;
+    let old_cap = *cap_ptr;
+    let old_ptr = *ptr_ptr;
+    let required = len.checked_add(additional).expect("0ass: capacity overflow");
+    let doubled = old_cap.saturating_mul(2);
+    let mut new_cap = core::cmp::max(doubled, required);
+    let min_cap = if size == 1 {
+        8
+    } else if size <= 1024 {
+        4
+    } else {
+        1
+    };
+    new_cap = core::cmp::max(new_cap, min_cap);
+    let new_size = new_cap
+        .checked_mul(size)
+        .filter(|&n| n <= isize::MAX as usize)
+        .expect("0ass: capacity overflow");
+    let new_ptr = if old_cap == 0 {
+        std::alloc::alloc(core::alloc::Layout::from_size_align_unchecked(new_size, align))
+    } else {
+        std::alloc::realloc(
+            old_ptr,
+            core::alloc::Layout::from_size_align_unchecked(old_cap * size, align),
+            new_size,
+        )
+    };
+    if new_ptr.is_null() {
+        std::alloc::handle_alloc_error(core::alloc::Layout::from_size_align_unchecked(
+            new_size, align,
+        ));
+    }
+    *ptr_ptr = new_ptr;
+    *cap_ptr = new_cap;
+}
+"#
+        }
+        _ => return String::new(),
+    };
+    tmpl.replace("__SHIM_NAME__", name)
+}
+
+/// Réécrit les appels externes reconnus vers des shims uniques et renvoie
+/// `(corps réécrit, définitions des shims)`.
+fn apply_shims(body: &str, symbol: &str) -> (String, String) {
+    use std::collections::BTreeSet;
+    let mut rewritten = body.to_string();
+    let mut kinds: BTreeSet<&'static str> = BTreeSet::new();
+    for sym in call_targets(body) {
+        if let Some(kind) = shim_kind(&sym) {
+            let name = format!("{symbol}_shim_{kind}");
+            rewritten = rewritten.replace(&sym, &name);
+            kinds.insert(kind);
+        }
+    }
+    if kinds.is_empty() {
+        return (rewritten, String::new());
+    }
+    let mut out = String::from(
+        "\n// 0ass : couche de shims pour les appels externes de l'assembleur.\n\
+         // Chaque shim est un point d'entrée stable qui retranscrit l'appel std.\n",
+    );
+    for kind in kinds {
+        out.push_str(&shim_def(kind, &format!("{symbol}_shim_{kind}")));
+        out.push('\n');
+    }
+    (rewritten, out)
+}
+
 /// Construit le remplacement d'une fonction : repli portable (corps d'origine),
 /// implémentation `naked_asm!` pour l'architecture courante, puis wrapper qui
 /// conserve la signature publique.
@@ -66,10 +249,23 @@ pub fn build_replacement(entry: &GenFn, arch: &str, cfg: &GenConfig) -> String {
     };
     let unsafe_kw = if sig.is_unsafe { "unsafe " } else { "" };
     let body = &sig.body;
-    let asm = naked_asm_block(&entry.body, symbol);
     // Asm compilé pour un jeu d'instructions plus large (AVX2/FMA) : il faut une
     // détection à l'exécution et un repli compilé génériquement.
     let native = cfg.native_enabled() && arch == "x86_64";
+    // `gather_local_closure` ajoute des corps de référence après le corps
+    // principal, séparés par `CLOSURE_MARKER`. Ils ne sont reliés à rien (pas de
+    // label) : inutiles dans le remplacement, on ne garde que le corps principal.
+    let live_body = entry
+        .body
+        .split(CLOSURE_MARKER)
+        .next()
+        .unwrap_or(entry.body.as_str());
+    let (asm_body, shims) = if cfg.keep_fallback && !native && arch == "x86_64" {
+        apply_shims(live_body, symbol)
+    } else {
+        (live_body.to_string(), String::new())
+    };
+    let asm = naked_asm_block(&asm_body, symbol);
 
     // Données référencées (chaînes, tables de saut…) : émises dans un bloc
     // `global_asm!` séparé, référencées par le code via le même préfixe.
@@ -159,7 +355,7 @@ pub fn build_replacement(entry: &GenFn, arch: &str, cfg: &GenConfig) -> String {
         {symbol}({args})
     }}
 }}
-"#,
+{shims}"#,
             vis_kw = vis_kw,
             unsafe_kw = unsafe_kw,
             name = name,
@@ -172,6 +368,7 @@ pub fn build_replacement(entry: &GenFn, arch: &str, cfg: &GenConfig) -> String {
             data_block = data_block,
             args = args,
             arch = arch,
+            shims = shims,
         );
     }
 
@@ -231,4 +428,58 @@ pub fn rewrite_all(src: &str, entries: &[GenFn], arch: &str, cfg: &GenConfig) ->
         out.replace_range(start..end, &block);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrites_known_external_calls_to_unique_shims() {
+        let body = "callq\t_RNvNtNtCshMZDxP1FGp6_4core5slice6memchr14memchr_aligned\n\tretq";
+        let (out, shims) = apply_shims(body, "demo_0ass_asm");
+        assert!(
+            out.contains("callq\tdemo_0ass_asm_shim_memchr_aligned"),
+            "{out}"
+        );
+        assert!(!out.contains("4core5slice6memchr"), "{out}");
+        assert!(
+            shims.contains("demo_0ass_asm_shim_memchr_aligned"),
+            "{shims}"
+        );
+    }
+
+    #[test]
+    fn reserve_shim_uses_cap_then_ptr_offsets() {
+        let body = "callq\t_RINvNvMs5_NtCs7O965yhFJjN_5alloc7raw_vecINtB8_11RawVecInnerpE7reserve21do_reserve_and_handleNtNtBa_5alloc6GlobalECskTRZ5fSbMbL_3gen\n\tretq";
+        let (out, shims) = apply_shims(body, "demo_0ass_asm");
+        assert!(
+            out.contains("demo_0ass_asm_shim_reserve_and_handle"),
+            "{out}"
+        );
+        assert!(
+            shims.contains("let cap_ptr = slf as *mut usize;"),
+            "{shims}"
+        );
+        assert!(
+            shims.contains("let ptr_ptr = slf.add(8) as *mut *mut u8;"),
+            "{shims}"
+        );
+    }
+
+    #[test]
+    fn leaves_unknown_calls_untouched() {
+        let body = "callq\t__rust_alloc\n\tretq";
+        let (out, shims) = apply_shims(body, "demo_0ass_asm");
+        assert_eq!(out, body);
+        assert!(shims.is_empty());
+    }
+
+    #[test]
+    fn drops_reference_only_closure_bodies() {
+        let entry_body = format!("pushq %rax\n\tretq\n\n{CLOSURE_MARKER}\n\tpushq %rbx\n\tretq");
+        let live = entry_body.split(CLOSURE_MARKER).next().unwrap();
+        assert!(!live.contains("pushq %rbx"));
+        assert!(live.contains("pushq %rax"));
+    }
 }
