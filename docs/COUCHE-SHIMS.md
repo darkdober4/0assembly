@@ -365,8 +365,11 @@ Projet synthétique : 54 000 lignes, 4 500 fonctions.
 |---|---:|
 | avant (O(n²)) | 5,23 s |
 | après (`LineIndex`) | 1,46 s |
+| + suppression des allocations `Vec<char>` de `starts_with`/`find_seq` | 1,17 s |
 
-→ **3,6× plus rapide** (−72 %), à comportement identique.
+→ **4,5× plus rapide** au total (−78 %), à comportement identique.
+Le second gain vient de `mask_source` : `starts_with`/`find_seq` faisaient un
+`needle.chars().collect()` **à chaque appel**, dans une boucle par position.
 
 ## Ce qui reste à faire
 

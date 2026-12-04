@@ -118,19 +118,29 @@ impl Default for ScanOptions {
 // ---------------------------------------------------------------------------
 
 fn starts_with(chars: &[char], at: usize, needle: &str) -> bool {
-    let n: Vec<char> = needle.chars().collect();
-    if at + n.len() > chars.len() {
-        return false;
+    // Pas d'allocation : `needle` est parcouru directement. Cette fonction est
+    // appelée pour chaque position et chaque délimiteur : le `Vec<char>` par
+    // appel dominait le coût de `mask_source`.
+    let mut i = at;
+    for c in needle.chars() {
+        if chars.get(i) != Some(&c) {
+            return false;
+        }
+        i += 1;
     }
-    chars[at..at + n.len()] == n[..]
+    true
 }
 
 fn find_seq(chars: &[char], from: usize, needle: &str) -> Option<usize> {
-    let n: Vec<char> = needle.chars().collect();
-    if n.is_empty() || from >= chars.len() {
+    let n = needle.chars().count();
+    if n == 0 || from >= chars.len() {
         return None;
     }
-    (from..=chars.len().saturating_sub(n.len())).find(|&i| chars[i..i + n.len()] == n[..])
+    let last = chars.len().saturating_sub(n);
+    if from > last {
+        return None;
+    }
+    (from..=last).find(|&i| starts_with(chars, i, needle))
 }
 
 fn line_end(chars: &[char], from: usize) -> usize {
