@@ -5,3 +5,6 @@ target/
 .idea/
 .vscode/
 *.zer0.bak
+
+# Pilote local de développement (non distribué).
+crates/zeroass_engine/examples/rungo.rs
