@@ -229,10 +229,27 @@ fn shell_timeout(
         c.args(["-c", &line]);
         c
     };
+    // Redirection vers des FICHIERS : un tube non lu se remplit (~64 Ko) et le
+    // processus bloque en écriture — le scan écrit un résumé volumineux, d'où
+    // un interblocage (« bloqué à exécution 1/3 »).
+    let stamp = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let out_path = std::env::temp_dir().join(format!("0ass-pgo-{stamp}.out"));
+    let err_path = std::env::temp_dir().join(format!("0ass-pgo-{stamp}.err"));
+    let out_file = std::fs::File::create(&out_path)
+        .with_context(|| format!("création de {}", out_path.display()))?;
+    let err_file = std::fs::File::create(&err_path)
+        .with_context(|| format!("création de {}", err_path.display()))?;
     cmd.current_dir(cwd)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file));
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -240,34 +257,25 @@ fn shell_timeout(
         .spawn()
         .with_context(|| format!("exécution impossible : {line}"))?;
     let start = std::time::Instant::now();
-    loop {
+    let (code, timed_out) = loop {
         if let Some(status) = child.try_wait()? {
-            let out = child.wait_with_output()?;
-            return Ok((
-                status.code().unwrap_or(-1),
-                format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                ),
-                false,
-            ));
+            break (status.code().unwrap_or(-1), false);
         }
         if start.elapsed().as_secs() >= secs {
             let _ = child.kill();
-            let out = child.wait_with_output()?;
-            return Ok((
-                -1,
-                format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                ),
-                true,
-            ));
+            let _ = child.wait();
+            break (-1, true);
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+    };
+    let text = format!(
+        "{}{}",
+        std::fs::read_to_string(&out_path).unwrap_or_default(),
+        std::fs::read_to_string(&err_path).unwrap_or_default()
+    );
+    let _ = std::fs::remove_file(&out_path);
+    let _ = std::fs::remove_file(&err_path);
+    Ok((code, text, timed_out))
 }
 
 fn build(project: &Path, command: &str, envs: &[(String, String)]) -> Result<()> {
