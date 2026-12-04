@@ -136,11 +136,14 @@ fn mask_range(out: &mut [u8], from: usize, to: usize) {
     if from >= end {
         return;
     }
-    for b in &mut out[from..end] {
-        if *b != b'\n' {
-            *b = b' ';
-        }
+    // `fill` utilise `memset` (vectorisé) ; `memchr` saute les newlines.
+    let mut start = from;
+    while let Some(rel) = memchr::memchr(b'\n', &out[start..end]) {
+        let nl = start + rel;
+        out[start..nl].fill(b' ');
+        start = nl + 1;
     }
+    out[start..end].fill(b' ');
 }
 
 /// Délimiteur de fin d'une chaîne brute : `"` + les `#` d'ouverture.
@@ -343,10 +346,9 @@ impl LineIndex {
     fn new(s: &str) -> Self {
         let mut starts = Vec::with_capacity(s.len() / 32 + 1);
         starts.push(0);
-        for (i, b) in s.bytes().enumerate() {
-            if b == b'\n' {
-                starts.push(i + 1);
-            }
+        // `memchr` vectorise la recherche de `\n` (AVX2 à l'exécution).
+        for pos in memchr::memchr_iter(b'\n', s.as_bytes()) {
+            starts.push(pos + 1);
         }
         Self { starts }
     }
@@ -504,19 +506,15 @@ fn count_keyword(haystack: &str, keyword: &str) -> usize {
     let bytes = haystack.as_bytes();
     let needle = trimmed.as_bytes();
     let mut count = 0usize;
-    let mut i = 0usize;
-    while i + needle.len() <= bytes.len() {
-        if &bytes[i..i + needle.len()] == needle {
-            let before_ok = i == 0 || !is_word_byte(bytes[i - 1]);
-            let after = i + needle.len();
-            let after_ok = after >= bytes.len() || !is_word_byte(bytes[after]);
-            if before_ok && after_ok {
-                count += 1;
-                i = after;
-                continue;
-            }
+    // `memmem` vectorise la recherche (memchr/two-way) au lieu du scan octet
+    // par octet précédent.
+    for at in memchr::memmem::find_iter(bytes, needle) {
+        let before_ok = at == 0 || !is_word_byte(bytes[at - 1]);
+        let after = at + needle.len();
+        let after_ok = after >= bytes.len() || !is_word_byte(bytes[after]);
+        if before_ok && after_ok {
+            count += 1;
         }
-        i += 1;
     }
     count
 }
@@ -862,31 +860,35 @@ fn count_arith(body: &str, from: usize) -> usize {
 
 /// Compte les indexations de collection (`a[i]`) dans un corps, après `from`.
 fn count_indexing(body: &str, from: usize) -> usize {
-    let chars: Vec<char> = body.chars().collect();
+    let bytes = body.as_bytes();
     let mut count = 0usize;
-    for (i, c) in chars.iter().enumerate() {
-        if *c != '[' || i <= from {
-            continue;
-        }
+    let mut search = from.saturating_add(1).min(bytes.len());
+    while search < bytes.len() {
+        // `memchr` saute directement au prochain `[` (AVX2 à l'exécution).
+        let Some(rel) = memchr::memchr(b'[', &bytes[search..]) else {
+            break;
+        };
+        let i = search + rel;
         let mut j = i + 1;
         let mut depth = 1i32;
-        while j < chars.len() && depth > 0 {
-            match chars[j] {
-                '[' => depth += 1,
-                ']' => depth -= 1,
+        while j < bytes.len() && depth > 0 {
+            match bytes[j] {
+                b'[' => depth += 1,
+                b']' => depth -= 1,
                 _ => {}
             }
             j += 1;
         }
         if depth == 0 && j - i > 2 {
-            let inner: String = chars[i + 1..j - 1].iter().collect();
+            let inner = &body[i + 1..j - 1];
             if inner
-                .chars()
-                .any(|c| c.is_alphanumeric() || c == '_' || c == '.')
+                .bytes()
+                .any(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
             {
                 count += 1;
             }
         }
+        search = i + 1;
     }
     count
 }

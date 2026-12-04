@@ -368,16 +368,32 @@ Projet synthétique : 54 000 lignes, 4 500 fonctions.
 | + suppression des allocations `Vec<char>` de `starts_with`/`find_seq` | 1,17 s |
 | + `body_end`/`scan_source` en octets (plus de `Vec<char>` ni de `String` par fonction) | 1,07 s |
 | + `mask_source` 100 % octets (Rust, conversion A39 retirée) | ~1,03 s |
+| + scans d'octets `memchr` (newlines, masquage, mots-clés) | ~0,91 s |
 
-→ **~5× plus rapide** au total (−80 %), à comportement identique.
-Les gains viennent de quatre choses : index de lignes, suppression des
+→ **~5,7× plus rapide** au total (−82 %), à comportement identique.
+Les gains viennent de cinq choses : index de lignes, suppression des
 allocations par appel dans `mask_source`, parcours en octets de `body_end`,
-puis `mask_source` entièrement en octets.
+`mask_source` entièrement en octets, puis scans d'octets vectorisés.
 
 Sur le **dépôt 0ass** (code riche en commentaires/chaînes), le scan passe de
 **0,190 s à 0,149 s** (médiane, **1,28×**) après le passage de `mask_source`
 en octets. La version conserve la longueur exacte du source, donc les offsets
 UTF-8 restent valides ; l'asm A39 de `mask_source` (5 % plus lent) a été retiré.
+
+### Boucles vectorisables réelles
+
+Le code est surtout du texte/IO : les seules réductions numériques (`stats`,
+`campaign`, `pgo`) portent sur 30–500 éléments, pas chaudes. Les vraies
+boucles SIMD sont des **scans d'octets** :
+
+- `LineIndex::new` : `memchr_iter('\n')` (AVX2 runtime) au lieu d'un `for` par octet ;
+- `mask_range` : `memchr('\n')` + `fill` (memset vectorisé) au lieu d'un `if` par octet ;
+- `count_keyword` : `memmem::find_iter` (memchr/two-way) au lieu du scan naïf ;
+- `count_indexing` : `memchr('[')` + parcours octets, sans `Vec<char>`.
+
+Mesures : projet synthétique **0,97 → 0,91 s** (~6 %), dépôt
+**0,135 → 0,128 s** (~5 %). Le reste du temps est le regex de
+`find_functions` et `detect_signals`.
 
 ## Ce qui reste à faire
 
