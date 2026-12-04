@@ -21,7 +21,7 @@ struct TaskResult {
 
 /// Une action demandée par l'utilisateur.
 enum Task {
-    Scan,
+    Scan { profile: bool },
     Asm { id: String },
     Export { id: String },
     Measure { id: String },
@@ -159,12 +159,12 @@ impl App {
         self.compile_progress = 0.0;
         std::thread::spawn(move || {
             let result = match task {
-                Task::Scan => {
+                Task::Scan { profile } => {
                     let options = CampaignOptions {
                         project_root: project.clone(),
                         report_root: Some(report_root.clone()),
                         skip_bench: false,
-                        skip_profile: false,
+                        profile_runtime: profile,
                     };
                     match campaign::run(&options) {
                         Ok(campaign) => TaskResult {
@@ -354,8 +354,21 @@ impl eframe::App for App {
                 ui.label(format!("projet : {}", self.project.display()));
                 ui.separator();
                 let busy = self.busy.is_some();
-                if ui.add_enabled(!busy, egui::Button::new("Scanner")).clicked() {
-                    self.spawn(Task::Scan, "scan");
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Scanner"))
+                    .on_hover_text("Scan statique + banc (sans profilage)")
+                    .clicked()
+                {
+                    self.spawn(Task::Scan { profile: false }, "scan");
+                }
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Profiler"))
+                    .on_hover_text(
+                        "Scan + profilage : build instrumenté puis exécution de [run] (plus long)",
+                    )
+                    .clicked()
+                {
+                    self.spawn(Task::Scan { profile: true }, "profilage");
                 }
                 if ui.add_enabled(!busy, egui::Button::new("Recharger")).clicked() {
                     self.reload();

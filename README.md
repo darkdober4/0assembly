@@ -50,7 +50,7 @@ cd mon-projet
 | `0ass gui` | ouvre l'interface |
 | `0ass --version` | affiche la version |
 
-Options : `--project <chemin>`, `--report <chemin>`, `--no-bench`, `--no-profile`, `--runs <n>`.
+Options : `--project <chemin>`, `--report <chemin>`, `--no-bench`, `--profile`, `--runs <n>`.
 
 ## Le profil : `0ass.toml`
 
@@ -152,9 +152,10 @@ Compter 30 exécutions minimum.
 
 Quand `[run]` est renseigné, le scan profile aussi le projet (compteurs PGO,
 via `llvm-profdata`) pour estimer la part de runtime de chaque fonction. Cette
-part alimente l'impact global et la suggestion de cible. `--no-bench` désactive
-le banc de mesure, `--no-profile` désactive le profilage (part de runtime
-inconnue).
+part alimente l'impact global et la suggestion de cible. Le profilage est
+**optionnel** : `0ass scan --profile` construit le projet en mode instrumenté
+et exécute `[run]`. Sans ce flag, le scan reste statique et rapide ; `--no-bench`
+désactive seulement le banc de mesure.
 
 ## PGO (optimisation par profil)
 
