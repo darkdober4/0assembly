@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use rayon::prelude::*;
 
 use zeroass_core::manifest::{
     BenchReport, Candidate, Manifest, ManifestProject, RejectedCandidate, Risk, TargetInfo,
@@ -157,88 +158,161 @@ pub fn run(options: &CampaignOptions) -> Result<Campaign> {
 /// Pré-filtrage : seules les fonctions réécrivables (pures) sont retenues
 /// comme candidats — le moteur d'asm ne peut convertir que ces fonctions.
 /// Les autres sont consignées dans `rejected`, avec leur motif.
+enum Built {
+    Candidate(Candidate),
+    Rejected(RejectedCandidate),
+}
+
 fn build_candidates(
     hits: &[ScanHit],
     total_score: f64,
     project_root: &Path,
     shares: Option<&std::collections::BTreeMap<String, f64>>,
 ) -> (Vec<Candidate>, Vec<RejectedCandidate>) {
-    let mut candidates: Vec<Candidate> = Vec::new();
-    let mut rejected: Vec<RejectedCandidate> = Vec::new();
-    for (next, h) in (1usize..).zip(hits.iter()) {
-        let id = format!("A{next}");
-        let path = project_root.join(&h.rel_path);
-        let src = match std::fs::read_to_string(&path) {
-            Ok(src) => src,
-            Err(e) => {
-                rejected.push(RejectedCandidate {
+    // Groupe les hits par fichier : une lecture + un index de lignes par
+    // fichier, au lieu d'une relecture du fichier par candidat.
+    let mut by_file: std::collections::BTreeMap<&str, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (i, h) in hits.iter().enumerate() {
+        by_file.entry(h.rel_path.as_str()).or_default().push(i);
+    }
+    let groups: Vec<(&str, Vec<usize>)> = by_file.into_iter().collect();
+
+    // Parallélisation au niveau fichier. L'ordre final est reconstruit par
+    // indice, donc les IDs `A1..` et l'ordre des candidats restent identiques.
+    let built_pairs: Vec<(usize, Built)> = groups
+        .par_iter()
+        .flat_map_iter(|(rel_path, indices)| {
+            build_file_group(rel_path, indices, hits, total_score, project_root, shares)
+        })
+        .collect();
+
+    let mut built: Vec<Option<Built>> = (0..hits.len()).map(|_| None).collect();
+    for (i, b) in built_pairs {
+        built[i] = Some(b);
+    }
+
+    let mut candidates = Vec::new();
+    let mut rejected = Vec::new();
+    for item in built {
+        match item.expect("chaque hit doit être traité") {
+            Built::Candidate(c) => candidates.push(c),
+            Built::Rejected(r) => rejected.push(r),
+        }
+    }
+    (candidates, rejected)
+}
+
+fn build_file_group(
+    rel_path: &str,
+    indices: &[usize],
+    hits: &[ScanHit],
+    total_score: f64,
+    project_root: &Path,
+    shares: Option<&std::collections::BTreeMap<String, f64>>,
+) -> Vec<(usize, Built)> {
+    let path = project_root.join(rel_path);
+    let src = match std::fs::read_to_string(&path) {
+        Ok(src) => src,
+        Err(e) => {
+            return indices
+                .iter()
+                .map(|&i| {
+                    let h = &hits[i];
+                    (
+                        i,
+                        Built::Rejected(RejectedCandidate {
+                            id: format!("A{}", i + 1),
+                            file: h.rel_path.clone(),
+                            fn_name: h.fn_name.clone(),
+                            reason: format!("fichier source illisible : {e}"),
+                        }),
+                    )
+                })
+                .collect();
+        }
+    };
+    let starts = crate::asmgen::line_starts(&src);
+
+    indices
+        .iter()
+        .map(|&i| {
+            let h = &hits[i];
+            let id = format!("A{}", i + 1);
+            if !crate::asmgen::is_rewritable_indexed(
+                &h.fn_name,
+                h.start_line,
+                h.end_line,
+                &src,
+                &starts,
+            ) {
+                return (
+                    i,
+                    Built::Rejected(RejectedCandidate {
+                        id,
+                        file: h.rel_path.clone(),
+                        fn_name: h.fn_name.clone(),
+                        reason: "non réécrivable (async/const/générique, fonction de \
+                                 test ou signature illisible)"
+                            .into(),
+                    }),
+                );
+            }
+            let (strat, reason) = strategy::propose(&h.metrics, &h.lang);
+            let share = if total_score > 0.0 {
+                h.score / total_score * 100.0
+            } else {
+                0.0
+            };
+            let targets = match strat.support {
+                strategy::TargetSupport::Portable => {
+                    vec!["portable (x86_64 + aarch64)".into()]
+                }
+                strategy::TargetSupport::PerArch => {
+                    vec!["x86_64".into(), "aarch64".into(), "repli scalaire".into()]
+                }
+            };
+            (
+                i,
+                Built::Candidate(Candidate {
                     id,
                     file: h.rel_path.clone(),
                     fn_name: h.fn_name.clone(),
-                    reason: format!("fichier source illisible : {e}"),
-                });
-                continue;
-            }
-        };
-        if !crate::asmgen::is_rewritable(&h.fn_name, h.start_line, h.end_line, &src) {
-            rejected.push(RejectedCandidate {
-                id,
-                file: h.rel_path.clone(),
-                fn_name: h.fn_name.clone(),
-                reason: "non réécrivable (async/const/générique, fonction de test ou \
-                         signature illisible)"
-                    .into(),
-            });
-            continue;
-        }
-        let (strat, reason) = strategy::propose(&h.metrics, &h.lang);
-        let share = if total_score > 0.0 {
-            h.score / total_score * 100.0
-        } else {
-            0.0
-        };
-        let targets = match strat.support {
-            strategy::TargetSupport::Portable => vec!["portable (x86_64 + aarch64)".into()],
-            strategy::TargetSupport::PerArch => {
-                vec!["x86_64".into(), "aarch64".into(), "repli scalaire".into()]
-            }
-        };
-        candidates.push(Candidate {
-            id,
-            file: h.rel_path.clone(),
-            fn_name: h.fn_name.clone(),
-            lang: h.lang.clone(),
-            start_line: h.start_line,
-            end_line: h.end_line,
-            runtime_share_pct: shares.and_then(|m| m.get(&h.fn_name).copied()),
-            hotness_estimate: (share * 10.0).min(100.0),
-            detected: h.signals.clone(),
-            strategy: strat.id.to_string(),
-            strategy_reason: reason,
-            targets,
-            measurement: None,
-            risk: Risk {
-                ub: match strat.risk {
-                    strategy::RiskLevel::Low => zeroass_core::manifest::RiskLevel::Low,
-                    strategy::RiskLevel::Medium => zeroass_core::manifest::RiskLevel::Medium,
-                    strategy::RiskLevel::High => zeroass_core::manifest::RiskLevel::High,
-                },
-                portability: match strat.support {
-                    strategy::TargetSupport::Portable => {
-                        zeroass_core::manifest::TargetSupport::Portable
-                    }
-                    strategy::TargetSupport::PerArch => {
-                        zeroass_core::manifest::TargetSupport::PerArch
-                    }
-                },
-                review_required: true,
-            },
-            compatibility: zeroass_core::manifest::Compatibility::default(),
-            status: zeroass_core::manifest::Status::Review,
-            confidence: h.confidence,
-        });
-    }
-    (candidates, rejected)
+                    lang: h.lang.clone(),
+                    start_line: h.start_line,
+                    end_line: h.end_line,
+                    runtime_share_pct: shares.and_then(|m| m.get(&h.fn_name).copied()),
+                    hotness_estimate: (share * 10.0).min(100.0),
+                    detected: h.signals.clone(),
+                    strategy: strat.id.to_string(),
+                    strategy_reason: reason,
+                    targets,
+                    measurement: None,
+                    risk: Risk {
+                        ub: match strat.risk {
+                            strategy::RiskLevel::Low => zeroass_core::manifest::RiskLevel::Low,
+                            strategy::RiskLevel::Medium => {
+                                zeroass_core::manifest::RiskLevel::Medium
+                            }
+                            strategy::RiskLevel::High => zeroass_core::manifest::RiskLevel::High,
+                        },
+                        portability: match strat.support {
+                            strategy::TargetSupport::Portable => {
+                                zeroass_core::manifest::TargetSupport::Portable
+                            }
+                            strategy::TargetSupport::PerArch => {
+                                zeroass_core::manifest::TargetSupport::PerArch
+                            }
+                        },
+                        review_required: true,
+                    },
+                    compatibility: zeroass_core::manifest::Compatibility::default(),
+                    status: zeroass_core::manifest::Status::Review,
+                    confidence: h.confidence,
+                }),
+            )
+        })
+        .collect()
 }
 
 /// Mesure le banc global du projet.

@@ -402,6 +402,30 @@ Mesures : projet synthétique **0,97 → 0,91 s** (~6 %), dépôt
 **0,135 → 0,128 s** (~5 %). Le reste du temps est le regex de
 `find_functions` et `detect_signals`.
 
+### Cache et parallélisation (`build_candidates` / `scan_project`)
+
+`build_candidates` relisait le fichier entier **pour chaque hit** et refaisait
+`src.lines().collect()`. Désormais :
+
+- les hits sont **groupés par `rel_path`** ; chaque fichier est lu **une fois** ;
+- un `line_starts` est calculé une fois par fichier ;
+- `is_rewritable_indexed` vérifie la fonction sur une **slice** (offsets), sans
+  rescanner le fichier ;
+- `scan_project` parallélise le scan **par fichier** (`rayon`) ;
+- `build_candidates` parallélise les groupes de fichiers, puis reconstruit
+  `built[i]` par indice : **mêmes IDs `A1..` et même ordre**.
+
+Mesures :
+
+| Cas | Avant | Après |
+|---|---:|---:|
+| 500 hits dans **un** fichier de 1,88 Mo | 0,913 s | **0,164 s (5,6×)** |
+| 20 fichiers / 60 000 lignes / 500 hits | 0,280 s | **0,108 s (2,6×)** |
+| idem, `RAYON_NUM_THREADS=1` | — | 0,178 s |
+
+→ le cache donne l'essentiel sur un gros fichier ; `rayon` apporte **1,65×**
+en plus sur un projet multi-fichiers. Candidats/IDs identiques (500).
+
 ## Ce qui reste à faire
 
 - [x] **Corriger le shim `RawVec`** : la disposition réelle est `cap` à 0 et

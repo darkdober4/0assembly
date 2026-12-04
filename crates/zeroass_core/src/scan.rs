@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use rayon::prelude::*;
 use regex::Regex;
 
 use crate::lang::{self, BodyStyle, LangProfile};
@@ -829,7 +830,7 @@ pub fn scan_source(src: &str, rel_path: &str, language: &LangProfile) -> Vec<Sca
 /// Parcours un projet et retourne les candidats, triés par score décroissant.
 pub fn scan_project(root: &Path, options: &ScanOptions) -> Vec<ScanHit> {
     let excludes: HashSet<&str> = options.excludes.iter().map(|s| s.as_str()).collect();
-    let mut hits = Vec::new();
+    let mut files: Vec<(PathBuf, String, &'static LangProfile)> = Vec::new();
     // Répertoires déjà parcourus (canoniques) : évite les boucles de liens
     // symboliques et les doublons entre racines.
     let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
@@ -841,7 +842,7 @@ pub fn scan_project(root: &Path, options: &ScanOptions) -> Vec<ScanHit> {
             root.join(scan_root)
         };
         if target.is_file() {
-            collect_file(&target, root, &mut hits);
+            push_scan_file(&target, root, &mut files);
             continue;
         }
         let mut stack = vec![target.clone()];
@@ -861,11 +862,17 @@ pub fn scan_project(root: &Path, options: &ScanOptions) -> Vec<ScanHit> {
                         }
                     }
                 } else {
-                    collect_file(&path, root, &mut hits);
+                    push_scan_file(&path, root, &mut files);
                 }
             }
         }
     }
+
+    // Scan parallèle par fichier : chaque fichier est indépendant.
+    let mut hits: Vec<ScanHit> = files
+        .par_iter()
+        .flat_map_iter(|(path, rel, language)| scan_file(path, rel, *language))
+        .collect();
 
     hits.sort_by(|a, b| {
         b.score
@@ -873,12 +880,17 @@ pub fn scan_project(root: &Path, options: &ScanOptions) -> Vec<ScanHit> {
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.rel_path.cmp(&b.rel_path))
             .then_with(|| a.start_line.cmp(&b.start_line))
+            .then_with(|| a.fn_name.cmp(&b.fn_name))
     });
     hits.truncate(options.max_hits);
     hits
 }
 
-fn collect_file(path: &Path, root: &Path, hits: &mut Vec<ScanHit>) {
+fn push_scan_file(
+    path: &Path,
+    root: &Path,
+    files: &mut Vec<(PathBuf, String, &'static LangProfile)>,
+) {
     let Some(ext) = path.extension().map(|e| e.to_string_lossy().to_string()) else {
         return;
     };
@@ -890,7 +902,7 @@ fn collect_file(path: &Path, root: &Path, hits: &mut Vec<ScanHit>) {
         .unwrap_or(path)
         .to_string_lossy()
         .replace('\\', "/");
-    hits.extend(scan_file(path, &rel, language));
+    files.push((path.to_path_buf(), rel, language));
 }
 
 #[cfg(test)]

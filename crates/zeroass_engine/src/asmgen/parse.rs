@@ -372,18 +372,75 @@ pub fn line_start(src: &str, line0: usize) -> usize {
 }
 
 pub fn is_rewritable(_fn_name: &str, start_line: usize, end_line: usize, src: &str) -> bool {
-    let lines: Vec<&str> = src.lines().collect();
-    let start = start_line.saturating_sub(1);
-    let end = end_line.min(lines.len());
-    let fn_text = lines[start..end].join("\n");
-    // Les fonctions de test ne sont pas compilées en release : leur conversion
-    // en assembleur n'a aucun sens (et casse la compilation du shim).
-    if is_test_fn(&lines, start) {
+    let starts = line_starts(src);
+    is_rewritable_indexed(_fn_name, start_line, end_line, src, &starts)
+}
+
+/// Débuts de ligne (octets) d'un source. `line_starts[0] = 0` ; le décalage
+/// de la ligne `i` est `line_starts[i]`.
+pub fn line_starts(src: &str) -> Vec<usize> {
+    let mut starts = Vec::with_capacity(src.len() / 32 + 1);
+    starts.push(0);
+    for p in memchr::memchr_iter(b'\n', src.as_bytes()) {
+        starts.push(p + 1);
+    }
+    starts
+}
+
+/// Comme [`is_rewritable`], mais avec un index de lignes pré-calculé : ne
+/// rescane pas tout le fichier pour chaque candidat.
+pub fn is_rewritable_indexed(
+    _fn_name: &str,
+    start_line: usize,
+    end_line: usize,
+    src: &str,
+    starts: &[usize],
+) -> bool {
+    let start0 = start_line.saturating_sub(1);
+    let Some(&start) = starts.get(start0) else {
+        return false;
+    };
+    if is_test_fn_at(src, starts, start0) {
         return false;
     }
-    parse_fn(&fn_text)
+    let end = starts.get(end_line).copied().unwrap_or(src.len());
+    if end < start {
+        return false;
+    }
+    parse_fn(&src[start..end])
         .map(|sig| !sig.is_async && !sig.is_const && !sig.is_generic)
         .unwrap_or(false)
+}
+
+fn line_at<'a>(src: &'a str, starts: &[usize], i: usize) -> &'a str {
+    let start = starts[i];
+    let end = starts
+        .get(i + 1)
+        .copied()
+        .map(|p| p.saturating_sub(1))
+        .unwrap_or(src.len());
+    &src[start..end]
+}
+
+/// Même logique que [`is_test_fn`], sans `Vec<&str>` de tout le fichier.
+fn is_test_fn_at(src: &str, starts: &[usize], start: usize) -> bool {
+    let mut i = start;
+    while i > 0 {
+        i -= 1;
+        let t = line_at(src, starts, i).trim();
+        if t.is_empty() || t.starts_with("///") || t.starts_with("//") {
+            continue;
+        }
+        if t.starts_with("#[") {
+            let lower = t.to_ascii_lowercase();
+            if lower.contains("test") || lower.contains("bench") {
+                return true;
+            }
+            continue;
+        }
+        break;
+    }
+    false
 }
 
 /// Détecte une fonction de test via ses attributs (`#[test]`, `#[cfg(test)]`,
