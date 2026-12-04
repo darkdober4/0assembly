@@ -399,6 +399,211 @@ fn write_run_command(project: &Path, command: &str) -> Result<()> {
     Ok(())
 }
 
+/// Lance PGO en **mode capture** : 0ass instrumente le programme puis le lance ;
+/// l'utilisateur l'utilise normalement, le quitte, et le profil de cette session
+/// réelle sert au rebuild optimisé.
+pub fn run_pgo_capture(project: &Path, report_dir: Option<&Path>) -> Result<PgoOutcome> {
+    let profile = ProjectProfile::load_or_default(project);
+    let Some(toolchain) = pgo_toolchain() else {
+        bail!(
+            "PGO : aucune toolchain ne fournit `profiler_builtins`. Sous Windows, \
+             installe la toolchain MSVC : `rustup toolchain install {PGO_FALLBACK_TOOLCHAIN}`"
+        );
+    };
+    let Some(profdata_tool) = profdata_of(toolchain.as_deref()) else {
+        bail!("PGO : llvm-profdata introuvable (`rustup component add llvm-tools-preview`)");
+    };
+    let binary = resolve_binary(project, &profile)
+        .or_else(|| discover_binary(project))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "PGO (capture) : binaire introuvable. Construis le projet \
+                 (`cargo build --release`) ou renseigne [build].binary"
+            )
+        })?;
+    let build_cmd = if profile.build.command.trim().is_empty() {
+        "cargo build --release".to_string()
+    } else {
+        profile.build.command.clone()
+    };
+    let tc_env: Vec<(String, String)> = match &toolchain {
+        Some(tc) => vec![("RUSTUP_TOOLCHAIN".to_string(), tc.clone())],
+        None => Vec::new(),
+    };
+    let with_tc = |extra: Vec<(String, String)>| -> Vec<(String, String)> {
+        let mut all = tc_env.clone();
+        all.extend(extra);
+        all
+    };
+
+    let work = match report_dir {
+        Some(dir) => dir.join("pgo"),
+        None => project.join("target").join("0ass-pgo"),
+    };
+    let prof_dir = work.join("profraw");
+    let _ = std::fs::remove_dir_all(&prof_dir);
+    std::fs::create_dir_all(&prof_dir)?;
+
+    // Sauvegarde du binaire d'origine (restauration si le gain n'est pas probant).
+    let backup = work.join("binary-original");
+    std::fs::copy(&binary, &backup)
+        .with_context(|| format!("sauvegarde de {}", binary.display()))?;
+
+    // 1. Mesure de référence (seulement si une charge [run] existe).
+    let measure_cmd = profile.run.command.trim().to_string();
+    let warmup = profile.run.warmup.max(1);
+    let runs = profile.run.runs.max(10);
+    let before = if measure_cmd.is_empty() {
+        None
+    } else {
+        build(project, &build_cmd, &with_tc(vec![]))?;
+        Some(runner::measure(&CommandSpec::new(&measure_cmd, project), warmup, runs)?)
+    };
+
+    // 2. Build instrumenté.
+    let gen_flag = format!("-Cprofile-generate={}", prof_dir.display());
+    build(project, &build_cmd, &with_tc(vec![("RUSTFLAGS".to_string(), gen_flag)]))?;
+
+    // 3. Capture : on lance le programme pour l'utilisateur.
+    eprintln!(
+        "PGO (capture) : utilisez le programme, puis quittez-le. \
+         Le profil de cette session servira à l'optimisation."
+    );
+    let mut cmd = Command::new(&binary);
+    cmd.current_dir(project)
+        .env("LLVM_PROFILE_FILE", prof_dir.join("capture-%p.profraw"));
+    for (k, v) in &tc_env {
+        cmd.env(k, v);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        cmd.creation_flags(CREATE_NEW_CONSOLE);
+    }
+    let status = cmd
+        .status()
+        .with_context(|| format!("lancement de {}", binary.display()))?;
+    if !status.success() {
+        // Une sortie non nulle n'est pas bloquante : le profil peut rester valable.
+        eprintln!("PGO (capture) : le programme s'est terminé avec {status}");
+    }
+
+    // 4. Fusion du profil.
+    let mut profraw: Vec<PathBuf> = std::fs::read_dir(&prof_dir)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().map(|e| e == "profraw").unwrap_or(false))
+        .collect();
+    profraw.sort();
+    if profraw.is_empty() {
+        // Rien n'a été exécuté : on restaure et on s'arrête.
+        let _ = std::fs::copy(&backup, &binary);
+        bail!("PGO (capture) : aucun profil collecté (le programme n'a rien exécuté ?)");
+    }
+    let merged = work.join("merged.profdata");
+    let mut merge = Command::new(&profdata_tool);
+    merge.arg("merge").arg("-o").arg(&merged);
+    for f in &profraw {
+        merge.arg(f);
+    }
+    let out = merge.output().with_context(|| "llvm-profdata introuvable")?;
+    if !out.status.success() {
+        let _ = std::fs::copy(&backup, &binary);
+        bail!(
+            "llvm-profdata merge a échoué :\n{}",
+            tail(&String::from_utf8_lossy(&out.stderr))
+        );
+    }
+
+    // 5. Rebuild optimisé.
+    let use_flag = format!("-Cprofile-use={}", merged.display());
+    if let Err(e) = build(project, &build_cmd, &with_tc(vec![("RUSTFLAGS".to_string(), use_flag)])) {
+        let _ = std::fs::copy(&backup, &binary);
+        bail!("rebuild PGO en échec, binaire restauré : {e}");
+    }
+
+    // 6. Copie suffixée.
+    let suffix = if toolchain
+        .as_deref()
+        .map(|t| t.contains("msvc"))
+        .unwrap_or(false)
+        || cfg!(target_env = "msvc")
+    {
+        "MSVC"
+    } else {
+        "PGO"
+    };
+    let mut tagged = tagged_copy(&binary, suffix).ok();
+
+    // 7. Mesure après + décision.
+    let mut message;
+    let mut gain = 0.0;
+    let mut mad = 0.0;
+    let mut mde = 0.0;
+    let mut significant = false;
+    if let Some(before) = before {
+        let after = runner::measure(&CommandSpec::new(&measure_cmd, project), warmup, runs)?;
+        let cmp = compare(&before, &after);
+        gain = cmp.local_gain_pct;
+        mad = cmp.mad_pct;
+        mde = cmp.mde_pct;
+        significant = cmp.significant;
+        let reliable = cmp.mad_pct <= 5.0;
+        if !reliable || !cmp.significant || cmp.local_gain_pct <= 0.0 {
+            // Restauration : le profil n'apporte rien de prouvé.
+            std::fs::copy(&backup, &binary)
+                .with_context(|| format!("restauration de {}", binary.display()))?;
+            if let Some(t) = &tagged {
+                let _ = std::fs::remove_file(t);
+            }
+            tagged = None;
+            message = if !reliable {
+                format!(
+                    "PGO (capture) : mesure NON FIABLE (bruit {:.1} %) — binaire restauré",
+                    cmp.mad_pct
+                )
+            } else if !cmp.significant {
+                format!(
+                    "PGO (capture) : gain {:+.1} % sous le seuil (MDE {:.1} %) — binaire restauré",
+                    cmp.local_gain_pct, cmp.mde_pct
+                )
+            } else {
+                format!(
+                    "PGO (capture) : régression {:+.1} % — binaire restauré",
+                    cmp.local_gain_pct
+                )
+            };
+        } else {
+            message = format!(
+                "PGO (capture) : gain {:+.1} % ({:.2} → {:.2} ms, bruit {:.1} %, MDE {:.1} %)",
+                cmp.local_gain_pct, cmp.before_ms, cmp.after_ms, cmp.mad_pct, cmp.mde_pct
+            );
+        }
+    } else {
+        message =
+            "PGO (capture) : profil appliqué (gain non mesuré : aucune charge [run])".to_string();
+    }
+
+    if let Some(t) = &tagged {
+        if std::path::Path::new(t).is_file() {
+            message.push_str(&format!(" · binaire : {}", t.display()));
+        }
+    }
+
+    Ok(PgoOutcome {
+        before_ms: 0.0,
+        after_ms: 0.0,
+        gain_pct: gain,
+        mad_pct: mad,
+        mde_pct: mde,
+        significant,
+        profdata: Some(merged),
+        binary: tagged,
+        message,
+    })
+}
+
 /// Lance PGO de bout en bout.
 pub fn run_pgo(project: &Path, report_dir: Option<&Path>) -> Result<PgoOutcome> {
     let mut profile = ProjectProfile::load_or_default(project);

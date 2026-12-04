@@ -26,6 +26,7 @@ enum Task {
     Measure { id: String },
     ExportAll,
     Pgo,
+    PgoCapture,
 }
 
 struct App {
@@ -185,6 +186,20 @@ impl App {
                 }
                 Task::Export { id } => {
                     run_asm_task(&project, report_dir.as_ref(), &id, true, &label)
+                }
+                Task::PgoCapture => {
+                    match zeroass_engine::pgo::run_pgo_capture(&project, report_dir.as_deref()) {
+                        Ok(o) => TaskResult {
+                            label: label.to_string(),
+                            message: o.message,
+                            manifest: None,
+                        },
+                        Err(e) => TaskResult {
+                            label: label.to_string(),
+                            message: format!("échec : {e}"),
+                            manifest: None,
+                        },
+                    }
                 }
                 Task::Pgo => match zeroass_engine::pgo::run_pgo(&project, report_dir.as_deref()) {
                     Ok(o) => TaskResult {
@@ -363,6 +378,15 @@ impl eframe::App for App {
                         let id = self.manifest.candidates[idx].id.clone();
                         self.spawn(Task::Export { id }, "export");
                     }
+                }
+                if ui
+                    .add_enabled(!busy, egui::Button::new("PGO (capture)"))
+                    .on_hover_text(
+                        "Instrumente le programme, le lance, capture ton usage réel, puis optimise et mesure",
+                    )
+                    .clicked()
+                {
+                    self.spawn(Task::PgoCapture, "pgo capture");
                 }
                 if ui
                     .add_enabled(!busy, egui::Button::new("PGO"))

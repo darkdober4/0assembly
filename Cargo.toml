@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/zeroass_core", "crates/zeroass_engine", "crates/zeroass_cli", "crates/zeroass_gui"]
 
 [workspace.package]
-version = "0.7.2"
+version = "0.8.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"

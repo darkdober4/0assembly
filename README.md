@@ -193,6 +193,13 @@ source :
 5. rebuild `-Cprofile-use` ;
 6. mesure après (gain, bruit, MDE).
 
+**Mode capture** (`PGO (capture)`) : pour les programmes interactifs (TUI), 0ass
+instrumente le binaire puis le lance dans une console dédiée. Utilisez-le
+normalement (30–60 s de travail réel), quittez-le : le profil de **cette session**
+sert au rebuild optimisé. Si aucune charge `[run]` n'existe, le gain n'est pas
+mesurable ; sinon le binaire d'origine est **restauré automatiquement** quand le
+gain n'est pas significatif (ou est une régression).
+
 Sans `[run].command`, 0ass tente de le **découvrir** : binaire de `Cargo.toml`
 dans `target/release`, puis essai de `--help` / `--version` (avec timeout de 5 s
 pour ne jamais bloquer sur un programme interactif). La commande trouvée est
