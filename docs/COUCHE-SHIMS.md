@@ -1,7 +1,8 @@
 # Couche de shims — convertir les appels externes d'une fonction en assembleur
 
-> Statut : **PoC validé au link, bug d'exécution restant sur l'allocateur**.
-> Document de travail pour reprendre plus tard. Rien n'est commité dans le code.
+> Statut : **conversion opérationnelle** — link + exécution, tests OK.
+> `extract_type_defs` s'exécute en assembleur ; les appels externes passent par
+> la couche de shims. Le code est commité dans `extract.rs`.
 
 ## Objectif
 
@@ -78,17 +79,12 @@ symbole existe toujours ; il peut appeler std, qui sera lié normalement.
 | `panic_cannot_unwind` | `shim_panic_cannot_unwind` | ✅ link + exécution |
 | `drop_glue::<Vec<String>>` | `shim_drop_vec_string` | ✅ link + exécution |
 | `drop_glue::<Vec<&str>>` | `shim_drop_vec_str` | ✅ link + exécution |
-| `RawVecInner::reserve::do_reserve_and_handle` | `shim_reserve_and_handle` | ⚠️ link OK, **runtime faux** |
-| `RawVecInner::finish_grow` | `shim_finish_grow` | ⚠️ link OK, **runtime faux** |
+| `RawVecInner::reserve::do_reserve_and_handle` | `shim_do_reserve_and_handle` | ✅ link + exécution |
+| `RawVecInner::finish_grow` | — (code mort supprimé) | ✅ plus référencé |
 | `RawVec::grow_one`, `handle_error`, `__rust_*` | — | résolus par std / le link |
 
-Résultat : **le link passe**, les tests démarrent. Le shim `RawVec` provoque :
-
-```
-memory allocation of 84776084080128 bytes failed
-```
-
-→ mauvaise valeur lue (`len`/`cap`/`Layout`) ou ABI de `finish_grow` incorrecte.
+Résultat : **41 tests unitaires passent** en debug et en release, plus
+`cargo test --workspace`.
 
 ## Détails ABI (RawVec)
 
@@ -109,13 +105,17 @@ unsafe fn finish_grow(
 ) -> Result<NonNull<[u8]>, TryReserveError>;
 ```
 
-Disposition supposée de `RawVecInner<Global>` :
+Disposition **réelle** de `RawVecInner<Global>` dans ce build (champs
+réordonnés par rustc — c'était exactement le bug du PoC) :
 
 ```
-offset 0  : ptr (Unique<u8>)
-offset 8  : cap (usize)
+offset 0  : cap (Cap = UsizeNoHighBit, lu comme usize)
+offset 8  : ptr (NonNull<u8>)
 offset 16 : alloc (Global, ZST)
 ```
+
+Le PoC lisait `ptr` puis `cap` : il interprétait un pointeur du tas (~42 To)
+comme une capacité, d'où `memory allocation of 84776084080128 bytes failed`.
 
 Sites d'appel observés dans le `.s` :
 
@@ -174,68 +174,67 @@ pub unsafe fn shim_drop_vec_str(p: *mut Vec<&str>) {
     core::ptr::drop_in_place(p);
 }
 
-// ⚠️ version PoC, incorrecte à l'exécution (cf. bug 84 To)
+/// Équivalent de `RawVecInner::grow_amortized` + `handle_error`.
 #[no_mangle]
 #[inline(never)]
-pub unsafe fn shim_reserve_and_handle(
+pub unsafe fn shim_do_reserve_and_handle(
     slf: *mut u8,
     len: usize,
     additional: usize,
     elem: core::alloc::Layout,
 ) {
-    let ptr = slf as *mut *mut u8;
-    let cap = slf.add(8) as *mut usize;
-    let old_ptr = *ptr;
-    let old_cap = *cap;
-    let required = len.saturating_add(additional);
-    let new_cap = core::cmp::max(old_cap.saturating_mul(2), required).max(1);
-    let new_ptr = shim_grow_alloc(old_ptr, old_cap, new_cap, elem);
-    *ptr = new_ptr;
-    *cap = new_cap;
-}
-
-#[no_mangle]
-#[inline(never)]
-pub unsafe fn shim_finish_grow(
-    slf: *const u8,
-    cap: usize,
-    elem: core::alloc::Layout,
-) -> Result<core::ptr::NonNull<[u8]>, std::collections::TryReserveError> {
-    let old_ptr = *(slf as *const *mut u8);
-    let old_cap = *(slf.add(8) as *const usize);
-    let new_ptr = shim_grow_alloc(old_ptr, old_cap, cap, elem);
-    let size = cap.saturating_mul(elem.size());
-    Ok(core::ptr::NonNull::slice_from_raw_parts(
-        core::ptr::NonNull::new_unchecked(new_ptr),
-        size,
-    ))
-}
-
-unsafe fn shim_grow_alloc(
-    old_ptr: *mut u8,
-    old_cap: usize,
-    new_cap: usize,
-    elem: core::alloc::Layout,
-) -> *mut u8 {
-    let elem_size = elem.size();
-    if elem_size == 0 {
-        return core::ptr::NonNull::<u8>::dangling().as_ptr();
+    let size = elem.size();
+    let align = elem.align();
+    if size == 0 {
+        return;
     }
-    let new_size = new_cap.checked_mul(elem_size).expect("capacité débordement");
-    let new_layout = core::alloc::Layout::from_size_align_unchecked(new_size, elem.align());
-    let p = if old_cap == 0 || old_ptr.is_null() {
-        std::alloc::alloc(new_layout)
+
+    // Champs réels de RawVecInner<Global> : cap à 0, ptr à 8.
+    let cap_ptr = slf as *mut usize;
+    let ptr_ptr = slf.add(8) as *mut *mut u8;
+    let old_cap = *cap_ptr;
+    let old_ptr = *ptr_ptr;
+
+    let required = len.checked_add(additional).expect("capacity overflow");
+    let doubled = old_cap.saturating_mul(2);
+    let mut new_cap = core::cmp::max(doubled, required);
+    let min_cap = if size == 1 {
+        8
+    } else if size <= 1024 {
+        4
+    } else {
+        1
+    };
+    new_cap = core::cmp::max(new_cap, min_cap);
+
+    let new_size = new_cap
+        .checked_mul(size)
+        .filter(|&n| n <= isize::MAX as usize)
+        .expect("capacity overflow");
+
+    let new_ptr = if old_cap == 0 {
+        std::alloc::alloc(core::alloc::Layout::from_size_align_unchecked(new_size, align))
     } else {
         let old_layout =
-            core::alloc::Layout::from_size_align_unchecked(old_cap * elem_size, elem.align());
+            core::alloc::Layout::from_size_align_unchecked(old_cap * size, align);
         std::alloc::realloc(old_ptr, old_layout, new_size)
     };
-    if p.is_null() {
-        std::alloc::handle_alloc_error(new_layout);
+    if new_ptr.is_null() {
+        std::alloc::handle_alloc_error(core::alloc::Layout::from_size_align_unchecked(
+            new_size, align,
+        ));
     }
-    p
+
+    *ptr_ptr = new_ptr;
+    *cap_ptr = new_cap;
 }
 ```
+
+> `finish_grow` n'a pas besoin de shim : 0ass colle après le corps principal
+> les fonctions voisines (`do_reserve_and_handle`, `finish_grow`,
+> `Lines::next`, `SplitWhitespace::next`…). Ce code mort référençait
+> `finish_grow`. On coupe le `naked_asm!` au dernier terminateur du corps
+> (dernier bloc `BB6`, `ud2`), ce qui supprime la référence.
 
 ## Procédure de reproduction
 
@@ -293,25 +292,25 @@ _RNvMs8_NtCs7O965yhFJjN_5alloc7raw_vecNtB5_11RawVecInner11finish_growCskTRZ5fSbM
 
 ## Ce qui reste à faire
 
-- [ ] **Corriger `shim_reserve_and_handle` / `shim_finish_grow`**
-  - Logger dans un **fichier** (pas `eprintln!` via PowerShell, qui a corrompu
-    l'encodage) : `slf`, `len`, `additional`, `size`, `align`, `old_ptr`,
-    `old_cap`.
-  - Vérifier l'ABI de `finish_grow` (sret) et l'ordre des arguments.
-  - Vérifier la disposition `RawVecInner` (ptr/cap) et la politique de croissance.
-  - Tester avec `Vec<&str>`, `Vec<String>` et `String`.
+- [x] **Corriger le shim `RawVec`** : la disposition réelle est `cap` à 0 et
+  `ptr` à 8 (et non l'inverse). La politique de croissance reproduit
+  `grow_amortized` : `max(cap * 2, len + additional, min_non_zero_cap(size))`.
+- [x] **Tests** : `cargo test -p zeroass_engine` (debug), `--release`, et
+  `cargo test --workspace` passent (41 tests unitaires).
+- [ ] **Rendre la découpe du code mort automatique** : aujourd'hui
+  `extract.rs` est généré puis tronqué au dernier bloc `BB6` par un script
+  externe. Il faudrait que 0ass n'inclue pas les fonctions voisines
+  (`do_reserve_and_handle`, `finish_grow`, `Lines::next`…) dans l'extraction.
 - [ ] **Corriger `rewrite_all`** (0ass) : la plage laisse une fin de fonction
   orpheline (`}` en trop) quand on convertit cette fonction. Trouver le
   décalage `start`/`end` ou l'entrée récursive fautive.
 - [ ] **Sortir les shims dans un module dédié** (`asmgen/shims.rs`) plutôt que
-  de les coller dans `extract.rs`.
-- [ ] **Tests** : unitaires par shim, fuzz, `cargo test --workspace`,
-  `--release`, et vérification mémoire.
+  de les coller dans `extract.rs`, et documenter la dépendance au toolchain.
 - [ ] **Décider** : garder `keep_fallback = true` + shims, ou refactorer
   `extract_type_defs` en cœur autonome (sans `Vec`/`String`/`lines`) pour
   supprimer tous les shims.
-- [ ] Nettoyer `%TEMP%\0ass-a1-fresh` et les exemples temporaires
-  (`export_one.rs`, `apply_one.rs`), déjà supprimés du dépôt.
+- [ ] Nettoyer `%TEMP%\0ass-a1-fresh`, `%TEMP%\0ass-rawvec` et les exemples
+  temporaires (`export_one.rs`, `apply_one.rs`), déjà supprimés du dépôt.
 
 ## Risques
 
