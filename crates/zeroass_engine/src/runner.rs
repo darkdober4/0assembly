@@ -41,9 +41,11 @@ pub fn normalize_command(line: &str) -> String {
     if !cfg!(windows) {
         return line.to_string();
     }
-    let Some(first) = line.split_whitespace().next() else {
+    let Some(first_raw) = line.split_whitespace().next() else {
         return line.to_string();
     };
+    // Chemin éventuellement entre guillemets (espaces).
+    let first = first_raw.trim_matches('"');
     if !(first.contains('/') || first.contains('\\')) {
         return line.to_string();
     }

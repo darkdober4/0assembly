@@ -193,6 +193,11 @@ source :
 5. rebuild `-Cprofile-use` ;
 6. mesure après (gain, bruit, MDE).
 
+Sans `[run].command`, 0ass tente de le **découvrir** : binaire de `Cargo.toml`
+dans `target/release`, puis essai de `--help` / `--version` (avec timeout de 5 s
+pour ne jamais bloquer sur un programme interactif). La commande trouvée est
+écrite dans `0ass.toml` et le résultat est marqué *profil approximatif*.
+
 Prérequis : une charge représentative dans `[run].command`, et une toolchain qui
 fournit `profiler_builtins` (MSVC sous Windows ; GNU ne le fournit pas).
 `llvm-profdata` vient avec `rustup component add llvm-tools-preview`.

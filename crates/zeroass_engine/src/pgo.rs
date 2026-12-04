@@ -40,11 +40,19 @@ fn resolve_binary(project: &Path, profile: &ProjectProfile) -> Option<PathBuf> {
         }
     }
     let first = profile.run.command.split_whitespace().next()?;
-    let mut p = project.join(first);
+    let first = first.trim_matches('"');
+    let mut p = if std::path::Path::new(first).is_absolute() {
+        PathBuf::from(first)
+    } else {
+        project.join(first)
+    };
     if !p.is_file() && cfg!(windows) && p.extension().is_none() {
         p.set_extension("exe");
     }
-    p.is_file().then_some(p)
+    if p.is_file() {
+        return Some(p);
+    }
+    discover_binary(project)
 }
 
 /// Copie le binaire sous `<nom>-<suffixe><ext>` et renvoie le chemin.
@@ -188,6 +196,65 @@ fn shell(line: &str, cwd: &Path, envs: &[(String, String)]) -> Result<(i32, Stri
     ))
 }
 
+/// Exécute une commande avec un délai maximum ; tue le processus au-delà.
+/// Renvoie `(code, sortie, expiré)`.
+fn shell_timeout(
+    line: &str,
+    cwd: &Path,
+    envs: &[(String, String)],
+    secs: u64,
+) -> Result<(i32, String, bool)> {
+    let line = crate::runner::normalize_command(line);
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/C", &line]);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.args(["-c", &line]);
+        c
+    };
+    cmd.current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("exécution impossible : {line}"))?;
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let out = child.wait_with_output()?;
+            return Ok((
+                status.code().unwrap_or(-1),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+                false,
+            ));
+        }
+        if start.elapsed().as_secs() >= secs {
+            let _ = child.kill();
+            let out = child.wait_with_output()?;
+            return Ok((
+                -1,
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+                true,
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 fn build(project: &Path, command: &str, envs: &[(String, String)]) -> Result<()> {
     let (code, text) = shell(command, project, envs)?;
     if code != 0 {
@@ -196,15 +263,172 @@ fn build(project: &Path, command: &str, envs: &[(String, String)]) -> Result<()>
     Ok(())
 }
 
+/// Noms de binaires déclarés dans `Cargo.toml` (paquet ou `[[bin]]`).
+fn cargo_binary_names(project: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let text = std::fs::read_to_string(project.join("Cargo.toml")).unwrap_or_default();
+    let mut section = String::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            section = t.to_string();
+            continue;
+        }
+        if section != "[package]" && section != "[[bin]]" {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("name") {
+            if let Some(v) = rest.trim_start().strip_prefix('=') {
+                let v = v.trim().trim_matches('"');
+                if !v.is_empty() && !out.iter().any(|x| x == v) {
+                    out.push(v.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Trouve le binaire du projet dans `target/release`.
+fn discover_binary(project: &Path) -> Option<PathBuf> {
+    let release = project.join("target").join("release");
+    for name in cargo_binary_names(project) {
+        for cand in [release.join(format!("{name}.exe")), release.join(&name)] {
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    let mut exes: Vec<PathBuf> = std::fs::read_dir(&release)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().map(|e| e == "exe").unwrap_or(false))
+        .collect();
+    exes.sort();
+    if exes.len() == 1 {
+        exes.into_iter().next()
+    } else {
+        None
+    }
+}
+
+/// Essaie des arguments inoffensifs (`--help`, `--version`…) avec un timeout,
+/// et renvoie la ligne de commande retenue.
+fn probe_workload(project: &Path, binary: &Path) -> Option<String> {
+    for arg in ["--help", "-h", "--version", "-V"] {
+        // Exécution directe (pas de shell) : évite les règles de quoting de cmd.
+        let mut cmd = Command::new(binary);
+        cmd.arg(arg)
+            .current_dir(project)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let Ok(mut child) = cmd.spawn() else {
+            continue;
+        };
+        let start = std::time::Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => {
+                    // Chemin sans espace : pas de guillemets (compatible cmd /C).
+                    let base = binary.display().to_string();
+                    let base = if base.contains(' ') {
+                        format!("\"{base}\"")
+                    } else {
+                        base
+                    };
+                    return Some(format!("{base} {arg}"));
+                }
+                Ok(Some(_)) => break,
+                Ok(None) => {
+                    if start.elapsed().as_secs() >= 5 {
+                        let _ = child.kill();
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    None
+}
+
+/// Écrit (ou complète) `[run].command` dans `0ass.toml`.
+fn write_run_command(project: &Path, command: &str) -> Result<()> {
+    let path = project.join("0ass.toml");
+    let mut text = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+        let name = project
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "projet".into());
+        format!(
+            "# Profil 0ass généré automatiquement.\n[project]\nname = \"{name}\"\nkind = \"generic\"\nsource_roots = [\".\"]\n"
+        )
+    });
+    let cmd = command.replace('\\', "\\\\").replace('"', "\\\"");
+    if text.contains("[run]") {
+        let mut out = String::new();
+        let mut in_run = false;
+        let mut replaced = false;
+        for line in text.lines() {
+            let t = line.trim();
+            if t.starts_with('[') {
+                in_run = t == "[run]";
+            }
+            if in_run && !replaced && t.starts_with("command") {
+                out.push_str(&format!("command = \"{cmd}\"\n"));
+                replaced = true;
+                continue;
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        text = out;
+        if !replaced {
+            // [run] existe sans command : on l'ajoute juste après l'en-tête.
+            text = text.replace("[run]\n", &format!("[run]\ncommand = \"{cmd}\"\n"));
+        }
+    } else {
+        text.push_str(&format!(
+            "\n[run]\ncommand = \"{cmd}\"\nwarmup = 1\nruns = 5\n"
+        ));
+    }
+    std::fs::write(&path, text).with_context(|| format!("écriture de {}", path.display()))?;
+    Ok(())
+}
+
 /// Lance PGO de bout en bout.
 pub fn run_pgo(project: &Path, report_dir: Option<&Path>) -> Result<PgoOutcome> {
-    let profile = ProjectProfile::load_or_default(project);
-    let run_cmd = profile.run.command.trim().to_string();
+    let mut profile = ProjectProfile::load_or_default(project);
+    let mut run_cmd = profile.run.command.trim().to_string();
+    // Pas de charge : on tente de la découvrir automatiquement.
+    let mut auto_run = false;
     if run_cmd.is_empty() {
-        bail!(
-            "PGO : aucune charge de travail. Renseigne [run].command dans 0ass.toml \
-             (la plus petite commande qui exerce le programme)"
-        );
+        let mut binary = discover_binary(project);
+        if binary.is_none() {
+            // Aucun binaire : on construit une première fois pour le découvrir.
+            let _ = build(project, "cargo build --release", &[]);
+            binary = discover_binary(project);
+        }
+        let binary = binary.ok_or_else(|| {
+            anyhow::anyhow!(
+                "PGO : aucun [run] et aucun binaire dans target/release. \
+                 Lance `cargo build --release` puis réessaie, ou renseigne [run].command"
+            )
+        })?;
+        let line = probe_workload(project, &binary).ok_or_else(|| {
+            anyhow::anyhow!(
+                "PGO : aucun [run] et {} ne répond pas à --help/--version (programme \
+                 interactif ?). Renseigne [run].command dans 0ass.toml",
+                binary.display()
+            )
+        })?;
+        write_run_command(project, &line)?;
+        run_cmd = line;
+        auto_run = true;
+        profile = ProjectProfile::load_or_default(project);
     }
     let Some(toolchain) = pgo_toolchain() else {
         bail!(
@@ -235,7 +459,11 @@ pub fn run_pgo(project: &Path, report_dir: Option<&Path>) -> Result<PgoOutcome> 
         profile.build.command.clone()
     };
     let warmup = profile.run.warmup.max(1);
-    let runs = profile.run.runs.max(10);
+    let runs = if auto_run {
+        profile.run.runs.clamp(5, 10)
+    } else {
+        profile.run.runs.max(10)
+    };
 
     let work = match report_dir {
         Some(dir) => dir.join("pgo"),
@@ -261,14 +489,21 @@ pub fn run_pgo(project: &Path, report_dir: Option<&Path>) -> Result<PgoOutcome> 
     // 3. Exécution de la charge → .profraw
     for _ in 0..runs {
         let file = prof_dir.join("run-%p.profraw");
-        let (code, text) = shell(
+        let (code, text, timed_out) = shell_timeout(
             &run_cmd,
             project,
             &with_tc(vec![(
                 "LLVM_PROFILE_FILE".to_string(),
                 file.to_string_lossy().to_string(),
             )]),
+            30,
         )?;
+        if timed_out {
+            bail!(
+                "la charge [run] ne s'est pas terminée en 30 s (programme interactif ?). \
+                 Renseigne une commande non interactive dans [run]"
+            );
+        }
         if code != 0 {
             bail!("la charge [run] a échoué (code {code}) :\n{}", tail(&text));
         }
@@ -336,6 +571,11 @@ pub fn run_pgo(project: &Path, report_dir: Option<&Path>) -> Result<PgoOutcome> 
             cmp.local_gain_pct, cmp.before_ms, cmp.after_ms, cmp.mad_pct, cmp.mde_pct
         )
     };
+    if auto_run {
+        message.push_str(&format!(
+            " · [run] auto-généré : {run_cmd} (profil approximatif)"
+        ));
+    }
     if let Some(b) = &binary {
         message.push_str(&format!(" · binaire : {}", b.display()));
     }
