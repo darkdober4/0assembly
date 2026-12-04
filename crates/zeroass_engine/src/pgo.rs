@@ -157,6 +157,21 @@ fn pgo_toolchain() -> Option<Option<String>> {
     None
 }
 
+/// Délai maximal d'une exécution de la charge (le binaire instrumenté est
+/// beaucoup plus lent : 30 s était insuffisant).
+const RUN_TIMEOUT_SECS: u64 = 300;
+
+/// Envoie un message de progression à l'interface.
+fn progress(msg: &str) {
+    if let Ok(mut messages) = crate::asmgen::progress_messages().lock() {
+        messages.push(msg.to_string());
+        let len = messages.len();
+        if len > 50 {
+            messages.drain(..len - 50);
+        }
+    }
+}
+
 fn tail(text: &str) -> String {
     let lines: Vec<&str> = text.lines().rev().take(10).collect();
     lines.into_iter().rev().collect::<Vec<_>>().join("\n")
@@ -680,10 +695,13 @@ pub fn run_pgo(project: &Path, report_dir: Option<&Path>) -> Result<PgoOutcome> 
         .with_context(|| format!("création de {}", prof_dir.display()))?;
 
     // 1. Référence : build normal (généralement déjà en cache) + mesure.
+    progress("PGO : build de référence…");
     build(project, &build_cmd, &with_tc(vec![]))?;
+    progress("PGO : mesure de référence…");
     let before = runner::measure(&CommandSpec::new(&run_cmd, project), warmup, runs)?;
 
     // 2. Build instrumenté.
+    progress("PGO : build instrumenté…");
     let gen_flag = format!("-Cprofile-generate={}", prof_dir.display());
     build(
         project,
@@ -692,7 +710,8 @@ pub fn run_pgo(project: &Path, report_dir: Option<&Path>) -> Result<PgoOutcome> 
     )?;
 
     // 3. Exécution de la charge → .profraw
-    for _ in 0..runs {
+    for i in 0..runs {
+        progress(&format!("PGO : exécution {}/{}…", i + 1, runs));
         let file = prof_dir.join("run-%p.profraw");
         let (code, text, timed_out) = shell_timeout(
             &run_cmd,
@@ -701,12 +720,12 @@ pub fn run_pgo(project: &Path, report_dir: Option<&Path>) -> Result<PgoOutcome> 
                 "LLVM_PROFILE_FILE".to_string(),
                 file.to_string_lossy().to_string(),
             )]),
-            30,
+            RUN_TIMEOUT_SECS,
         )?;
         if timed_out {
             bail!(
-                "la charge [run] ne s'est pas terminée en 30 s (programme interactif ?). \
-                 Renseigne une commande non interactive dans [run]"
+                "la charge [run] ne s'est pas terminée en {RUN_TIMEOUT_SECS} s. \
+                 Programme interactif ? Renseigne une commande non interactive dans [run]"
             );
         }
         if code != 0 {
@@ -715,6 +734,7 @@ pub fn run_pgo(project: &Path, report_dir: Option<&Path>) -> Result<PgoOutcome> 
     }
 
     // 4. Fusion du profil.
+    progress("PGO : fusion du profil…");
     let mut profraw: Vec<PathBuf> = std::fs::read_dir(&prof_dir)?
         .flatten()
         .map(|e| e.path())
@@ -739,6 +759,7 @@ pub fn run_pgo(project: &Path, report_dir: Option<&Path>) -> Result<PgoOutcome> 
     }
 
     // 5. Rebuild optimisé par le profil.
+    progress("PGO : rebuild optimisé…");
     let use_flag = format!("-Cprofile-use={}", merged.display());
     build(
         project,
@@ -762,6 +783,7 @@ pub fn run_pgo(project: &Path, report_dir: Option<&Path>) -> Result<PgoOutcome> 
         .and_then(|bin| tagged_copy(&bin, suffix).ok());
 
     // 6. Mesure après.
+    progress("PGO : mesure finale…");
     let after = runner::measure(&CommandSpec::new(&run_cmd, project), warmup, runs)?;
     let cmp = compare(&before, &after);
 
