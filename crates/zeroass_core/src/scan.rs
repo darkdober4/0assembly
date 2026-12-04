@@ -179,6 +179,9 @@ fn rust_raw_string(chars: &[char], at: usize) -> Option<(usize, String)> {
     Some((i - at + 1, close))
 }
 
+// 0ass : repli portable (corps d'origine, inchangé) — utilisé si le chemin
+// assembleur n'est pas pris (autre architecture, build portable).
+#[cfg(not(target_arch = "x86_64"))]
 fn mask_range(out: &mut [char], from: usize, to: usize) {
     let end = to.min(out.len());
     if from >= end {
@@ -189,6 +192,156 @@ fn mask_range(out: &mut [char], from: usize, to: usize) {
             *c = ' ';
         }
     }
+}
+
+// 0ass : implémentation assembleur (x86_64), générée et mesurée.
+#[cfg(target_arch = "x86_64")]
+#[allow(improper_ctypes_definitions)]
+#[unsafe(naked)]
+extern "C" fn mask_range_0ass_asm(out: &mut [char], from: usize, to: usize) {
+    core::arch::naked_asm!(
+        "	pushq	%rsi",
+        "	movq	8(%rcx), %rax",
+        "	cmpq	%rax, %r8",
+        "	cmovbq	%r8, %rax",
+        "	cmpq	%rdx, %rax",
+        "	jbe	_0ass_mask_range_0ass_asm_BB0_26",
+        "	movq	(%rcx), %rcx",
+        "	leaq	(%rcx,%rdx,4), %r8",
+        "	notq	%rdx",
+        "	addq	%rax, %rdx",
+        "	movabsq	$4611686018427387903, %r9",
+        "	andq	%rdx, %r9",
+        "	cmpq	$7, %r9",
+        "	jae	_0ass_mask_range_0ass_asm_BB0_3",
+        "	movq	%r8, %rdx",
+        "	jmp	_0ass_mask_range_0ass_asm_BB0_22",
+        "_0ass_mask_range_0ass_asm_BB0_3:",
+        "	incq	%r9",
+        "	movq	%r9, %r10",
+        "	andq	$-8, %r10",
+        "	leaq	(%r8,%r10,4), %rdx",
+        "	xorl	%r11d, %r11d",
+        "	movdqa	_0ass_mask_range_0ass_asm_CPI0_0(%rip), %xmm0",
+        "	pcmpeqd	%xmm1, %xmm1",
+        "	jmp	_0ass_mask_range_0ass_asm_BB0_4",
+        "	.p2align	4",
+        "_0ass_mask_range_0ass_asm_BB0_20:",
+        "	addq	$8, %r11",
+        "	cmpq	%r11, %r10",
+        "	je	_0ass_mask_range_0ass_asm_BB0_21",
+        "_0ass_mask_range_0ass_asm_BB0_4:",
+        "	movdqu	(%r8,%r11,4), %xmm2",
+        "	pcmpeqd	%xmm0, %xmm2",
+        "	movd	%xmm2, %esi",
+        "	notl	%esi",
+        "	testb	$1, %sil",
+        "	jne	_0ass_mask_range_0ass_asm_BB0_5",
+        "	pxor	%xmm1, %xmm2",
+        "	pextrw	$2, %xmm2, %esi",
+        "	testb	$1, %sil",
+        "	jne	_0ass_mask_range_0ass_asm_BB0_7",
+        "_0ass_mask_range_0ass_asm_BB0_8:",
+        "	pextrw	$4, %xmm2, %esi",
+        "	testb	$1, %sil",
+        "	jne	_0ass_mask_range_0ass_asm_BB0_9",
+        "_0ass_mask_range_0ass_asm_BB0_10:",
+        "	pextrw	$6, %xmm2, %esi",
+        "	testb	$1, %sil",
+        "	je	_0ass_mask_range_0ass_asm_BB0_12",
+        "_0ass_mask_range_0ass_asm_BB0_11:",
+        "	movl	$32, 12(%r8,%r11,4)",
+        "_0ass_mask_range_0ass_asm_BB0_12:",
+        "	movdqu	16(%r8,%r11,4), %xmm2",
+        "	pcmpeqd	%xmm0, %xmm2",
+        "	movd	%xmm2, %esi",
+        "	notl	%esi",
+        "	testb	$1, %sil",
+        "	jne	_0ass_mask_range_0ass_asm_BB0_13",
+        "	pxor	%xmm1, %xmm2",
+        "	pextrw	$2, %xmm2, %esi",
+        "	testb	$1, %sil",
+        "	jne	_0ass_mask_range_0ass_asm_BB0_15",
+        "_0ass_mask_range_0ass_asm_BB0_16:",
+        "	pextrw	$4, %xmm2, %esi",
+        "	testb	$1, %sil",
+        "	jne	_0ass_mask_range_0ass_asm_BB0_17",
+        "_0ass_mask_range_0ass_asm_BB0_18:",
+        "	pextrw	$6, %xmm2, %esi",
+        "	testb	$1, %sil",
+        "	je	_0ass_mask_range_0ass_asm_BB0_20",
+        "	jmp	_0ass_mask_range_0ass_asm_BB0_19",
+        "	.p2align	4",
+        "_0ass_mask_range_0ass_asm_BB0_5:",
+        "	movl	$32, (%r8,%r11,4)",
+        "	pxor	%xmm1, %xmm2",
+        "	pextrw	$2, %xmm2, %esi",
+        "	testb	$1, %sil",
+        "	je	_0ass_mask_range_0ass_asm_BB0_8",
+        "_0ass_mask_range_0ass_asm_BB0_7:",
+        "	movl	$32, 4(%r8,%r11,4)",
+        "	pextrw	$4, %xmm2, %esi",
+        "	testb	$1, %sil",
+        "	je	_0ass_mask_range_0ass_asm_BB0_10",
+        "_0ass_mask_range_0ass_asm_BB0_9:",
+        "	movl	$32, 8(%r8,%r11,4)",
+        "	pextrw	$6, %xmm2, %esi",
+        "	testb	$1, %sil",
+        "	jne	_0ass_mask_range_0ass_asm_BB0_11",
+        "	jmp	_0ass_mask_range_0ass_asm_BB0_12",
+        "	.p2align	4",
+        "_0ass_mask_range_0ass_asm_BB0_13:",
+        "	movl	$32, 16(%r8,%r11,4)",
+        "	pxor	%xmm1, %xmm2",
+        "	pextrw	$2, %xmm2, %esi",
+        "	testb	$1, %sil",
+        "	je	_0ass_mask_range_0ass_asm_BB0_16",
+        "_0ass_mask_range_0ass_asm_BB0_15:",
+        "	movl	$32, 20(%r8,%r11,4)",
+        "	pextrw	$4, %xmm2, %esi",
+        "	testb	$1, %sil",
+        "	je	_0ass_mask_range_0ass_asm_BB0_18",
+        "_0ass_mask_range_0ass_asm_BB0_17:",
+        "	movl	$32, 24(%r8,%r11,4)",
+        "	pextrw	$6, %xmm2, %esi",
+        "	testb	$1, %sil",
+        "	je	_0ass_mask_range_0ass_asm_BB0_20",
+        "_0ass_mask_range_0ass_asm_BB0_19:",
+        "	movl	$32, 28(%r8,%r11,4)",
+        "	jmp	_0ass_mask_range_0ass_asm_BB0_20",
+        "_0ass_mask_range_0ass_asm_BB0_21:",
+        "	cmpq	%r10, %r9",
+        "	jne	_0ass_mask_range_0ass_asm_BB0_22",
+        "_0ass_mask_range_0ass_asm_BB0_26:",
+        "	popq	%rsi",
+        "	retq",
+        "_0ass_mask_range_0ass_asm_BB0_22:",
+        "	leaq	(%rcx,%rax,4), %rax",
+        "	jmp	_0ass_mask_range_0ass_asm_BB0_23",
+        "	.p2align	4",
+        "_0ass_mask_range_0ass_asm_BB0_25:",
+        "	addq	$4, %rdx",
+        "	cmpq	%rax, %rdx",
+        "	je	_0ass_mask_range_0ass_asm_BB0_26",
+        "_0ass_mask_range_0ass_asm_BB0_23:",
+        "	cmpl	$10, (%rdx)",
+        "	je	_0ass_mask_range_0ass_asm_BB0_25",
+        "	movl	$32, (%rdx)",
+        "	jmp	_0ass_mask_range_0ass_asm_BB0_25",
+        options(att_syntax),
+    );
+}
+
+// 0ass : données référencées (pool de constantes).
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".section	.rdata,\"dr\"\n	.p2align	4\n_0ass_mask_range_0ass_asm_CPI0_0:\n	.long	10\n	.long	10\n	.long	10\n	.long	10\n.text\n"
+);
+
+// 0ass : wrapper — signature publique inchangée, le reste du programme compile.
+#[cfg(target_arch = "x86_64")]
+fn mask_range(out: &mut [char], from: usize, to: usize) {
+    mask_range_0ass_asm(out, from, to)
 }
 
 /// Remplace commentaires et contenus de chaînes par des espaces (les délimiteurs
@@ -653,6 +806,9 @@ fn is_ident_byte(b: u8) -> bool {
 }
 
 /// Compte les opérations arithmétiques binaires (` + `, ` * `, ...) après `from`.
+// 0ass : repli portable (corps d'origine, inchangé) — utilisé si le chemin
+// assembleur n'est pas pris (autre architecture, build portable).
+#[cfg(not(target_arch = "x86_64"))]
 fn count_arith(body: &str, from: usize) -> usize {
     let mut count = 0usize;
     let bytes = body.as_bytes();
@@ -673,6 +829,128 @@ fn count_arith(body: &str, from: usize) -> usize {
         }
     }
     count
+}
+
+// 0ass : implémentation assembleur (x86_64), générée et mesurée.
+#[cfg(target_arch = "x86_64")]
+#[allow(improper_ctypes_definitions)]
+#[unsafe(naked)]
+extern "C" fn count_arith_0ass_asm(body: &str, from: usize) -> usize {
+    core::arch::naked_asm!(
+        "	pushq	%r15",
+        "	pushq	%r14",
+        "	pushq	%r12",
+        "	pushq	%rsi",
+        "	pushq	%rdi",
+        "	pushq	%rbp",
+        "	pushq	%rbx",
+        "	movq	8(%rcx), %r8",
+        "	testq	%r8, %r8",
+        "	je	_0ass_count_arith_0ass_asm_BB0_2",
+        "	movq	(%rcx), %r9",
+        "	leaq	(%r9,%r8), %r10",
+        "	leaq	1(%r9), %r11",
+        "	xorl	%eax, %eax",
+        "	movabsq	$189115999977472, %rsi",
+        "	movabsq	$4294981120, %rdi",
+        "	xorl	%r14d, %r14d",
+        "	jmp	_0ass_count_arith_0ass_asm_BB0_6",
+        "_0ass_count_arith_0ass_asm_BB0_2:",
+        "	xorl	%eax, %eax",
+        "_0ass_count_arith_0ass_asm_BB0_3:",
+        "	popq	%rbx",
+        "	popq	%rbp",
+        "	popq	%rdi",
+        "	popq	%rsi",
+        "	popq	%r12",
+        "	popq	%r14",
+        "	popq	%r15",
+        "	retq",
+        "_0ass_count_arith_0ass_asm_BB0_4:",
+        "	incq	%rax",
+        "_0ass_count_arith_0ass_asm_BB0_5:",
+        "	addq	%rbx, %r9",
+        "	incq	%r9",
+        "	cmpq	%r10, %r9",
+        "	je	_0ass_count_arith_0ass_asm_BB0_3",
+        "_0ass_count_arith_0ass_asm_BB0_6:",
+        "	movq	%r14, %rcx",
+        "	xorl	%ebx, %ebx",
+        "	jmp	_0ass_count_arith_0ass_asm_BB0_8",
+        "	.p2align	4",
+        "_0ass_count_arith_0ass_asm_BB0_7:",
+        "	leaq	(%r9,%rbx), %r14",
+        "	incq	%r14",
+        "	incq	%rbx",
+        "	cmpq	%r10, %r14",
+        "	je	_0ass_count_arith_0ass_asm_BB0_3",
+        "_0ass_count_arith_0ass_asm_BB0_8:",
+        "	leaq	(%rcx,%rbx), %r14",
+        "	cmpq	%rdx, %r14",
+        "	jbe	_0ass_count_arith_0ass_asm_BB0_7",
+        "	movzbl	(%r9,%rbx), %r14d",
+        "	cmpq	$47, %r14",
+        "	ja	_0ass_count_arith_0ass_asm_BB0_7",
+        "	btq	%r14, %rsi",
+        "	jae	_0ass_count_arith_0ass_asm_BB0_7",
+        "	leaq	(%rcx,%rbx), %r15",
+        "	decq	%r15",
+        "	leaq	(%rcx,%rbx), %r14",
+        "	incq	%r14",
+        "	cmpq	%r8, %r15",
+        "	jae	_0ass_count_arith_0ass_asm_BB0_5",
+        "	addq	%r11, %rcx",
+        "	movzbl	-2(%rbx,%rcx), %r15d",
+        "	xorl	%r12d, %r12d",
+        "	cmpq	$32, %r15",
+        "	ja	_0ass_count_arith_0ass_asm_BB0_19",
+        "	btq	%r15, %rdi",
+        "	jae	_0ass_count_arith_0ass_asm_BB0_19",
+        "	cmpq	%r8, %r14",
+        "	jae	_0ass_count_arith_0ass_asm_BB0_18",
+        "	movzbl	(%rcx,%rbx), %ecx",
+        "	cmpb	$32, %cl",
+        "	ja	_0ass_count_arith_0ass_asm_BB0_18",
+        "	movq	%rdi, %r12",
+        "	shrq	%cl, %r12",
+        "	jmp	_0ass_count_arith_0ass_asm_BB0_19",
+        "	.p2align	4",
+        "_0ass_count_arith_0ass_asm_BB0_18:",
+        "	xorl	%r12d, %r12d",
+        "_0ass_count_arith_0ass_asm_BB0_19:",
+        "	leal	-48(%r15), %ecx",
+        "	xorl	%ebp, %ebp",
+        "	cmpb	$10, %cl",
+        "	setb	%bpl",
+        "	xorl	%ecx, %ecx",
+        "	cmpb	$91, %r15b",
+        "	setb	%cl",
+        "	cmpb	$65, %r15b",
+        "	cmovael	%ecx, %ebp",
+        "	xorl	%ecx, %ecx",
+        "	cmpb	$123, %r15b",
+        "	setb	%cl",
+        "	cmpb	$97, %r15b",
+        "	cmovbl	%ebp, %ecx",
+        "	cmpb	$1, %cl",
+        "	jne	_0ass_count_arith_0ass_asm_BB0_21",
+        "	testb	$1, %r12b",
+        "	jne	_0ass_count_arith_0ass_asm_BB0_4",
+        "	jmp	_0ass_count_arith_0ass_asm_BB0_5",
+        "_0ass_count_arith_0ass_asm_BB0_21:",
+        "	cmpb	$95, %r15b",
+        "	sete	%cl",
+        "	testb	%cl, %r12b",
+        "	je	_0ass_count_arith_0ass_asm_BB0_5",
+        "	jmp	_0ass_count_arith_0ass_asm_BB0_4",
+        options(att_syntax),
+    );
+}
+
+// 0ass : wrapper — signature publique inchangée, le reste du programme compile.
+#[cfg(target_arch = "x86_64")]
+fn count_arith(body: &str, from: usize) -> usize {
+    count_arith_0ass_asm(body, from)
 }
 
 /// Compte les indexations de collection (`a[i]`) dans un corps, après `from`.

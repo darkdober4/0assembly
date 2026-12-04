@@ -357,6 +357,9 @@ pub fn rename_fn(src: &str, name: &str) -> String {
 }
 
 /// Décalage (octet) du début de la ligne `line0` (0-based).
+// 0ass : repli portable (corps d'origine, inchangé) — utilisé si le chemin
+// assembleur n'est pas pris (autre architecture, build portable).
+#[cfg(not(target_arch = "x86_64"))]
 pub fn line_start(src: &str, line0: usize) -> usize {
     let bytes = src.as_bytes();
     let mut line = 0usize;
@@ -371,6 +374,45 @@ pub fn line_start(src: &str, line0: usize) -> usize {
         i += 1;
     }
     src.len()
+}
+
+// 0ass : implémentation assembleur (x86_64), générée et mesurée.
+#[cfg(target_arch = "x86_64")]
+#[allow(improper_ctypes_definitions)]
+#[unsafe(naked)]
+extern "C" fn line_start_0ass_asm(src: &str, line0: usize) -> usize {
+    core::arch::naked_asm!(
+        "	movq	8(%rcx), %r8",
+        "	testq	%r8, %r8",
+        "	je	_0ass_line_start_0ass_asm_BB0_1",
+        "	movq	(%rcx), %rcx",
+        "	xorl	%eax, %eax",
+        "	xorl	%r9d, %r9d",
+        "	.p2align	4",
+        "_0ass_line_start_0ass_asm_BB0_3:",
+        "	cmpq	%rdx, %r9",
+        "	je	_0ass_line_start_0ass_asm_BB0_6",
+        "	xorl	%r10d, %r10d",
+        "	cmpb	$10, (%rcx,%rax)",
+        "	sete	%r10b",
+        "	addq	%r10, %r9",
+        "	incq	%rax",
+        "	cmpq	%rax, %r8",
+        "	jne	_0ass_line_start_0ass_asm_BB0_3",
+        "	movq	%r8, %rax",
+        "_0ass_line_start_0ass_asm_BB0_6:",
+        "	retq",
+        "_0ass_line_start_0ass_asm_BB0_1:",
+        "	xorl	%eax, %eax",
+        "	retq",
+        options(att_syntax),
+    );
+}
+
+// 0ass : wrapper — signature publique inchangée, le reste du programme compile.
+#[cfg(target_arch = "x86_64")]
+pub fn line_start(src: &str, line0: usize) -> usize {
+    line_start_0ass_asm(src, line0)
 }
 
 pub fn is_rewritable(_fn_name: &str, start_line: usize, end_line: usize, src: &str) -> bool {
