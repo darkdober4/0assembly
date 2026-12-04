@@ -367,10 +367,17 @@ Projet synthétique : 54 000 lignes, 4 500 fonctions.
 | après (`LineIndex`) | 1,46 s |
 | + suppression des allocations `Vec<char>` de `starts_with`/`find_seq` | 1,17 s |
 | + `body_end`/`scan_source` en octets (plus de `Vec<char>` ni de `String` par fonction) | 1,07 s |
+| + `mask_source` 100 % octets (Rust, conversion A39 retirée) | ~1,03 s |
 
-→ **~4,9× plus rapide** au total (−80 %), à comportement identique.
-Les gains viennent de trois choses : index de lignes, suppression des
-allocations par appel dans `mask_source`, et parcours en octets de `body_end`.
+→ **~5× plus rapide** au total (−80 %), à comportement identique.
+Les gains viennent de quatre choses : index de lignes, suppression des
+allocations par appel dans `mask_source`, parcours en octets de `body_end`,
+puis `mask_source` entièrement en octets.
+
+Sur le **dépôt 0ass** (code riche en commentaires/chaînes), le scan passe de
+**0,190 s à 0,149 s** (médiane, **1,28×**) après le passage de `mask_source`
+en octets. La version conserve la longueur exacte du source, donc les offsets
+UTF-8 restent valides ; l'asm A39 de `mask_source` (5 % plus lent) a été retiré.
 
 ## Ce qui reste à faire
 

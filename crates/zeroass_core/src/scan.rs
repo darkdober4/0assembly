@@ -116,37 +116,31 @@ impl Default for ScanOptions {
 // ---------------------------------------------------------------------------
 // Masquage : commentaires et chaînes sont remplacés par des espaces.
 // ---------------------------------------------------------------------------
+//
+// Version **octets** : `out` conserve la longueur exacte du source, donc les
+// offsets (regex, `LineIndex`, `body_end`) restent valides même en UTF-8.
 
-fn starts_with(chars: &[char], at: usize, needle: &str) -> bool {
-    // Pas d'allocation : `needle` est parcouru directement. Cette fonction est
-    // appelée pour chaque position et chaque délimiteur : le `Vec<char>` par
-    // appel dominait le coût de `mask_source`.
-    let mut i = at;
-    for c in needle.chars() {
-        if chars.get(i) != Some(&c) {
-            return false;
+fn starts_with(src: &str, at: usize, needle: &str) -> bool {
+    src.get(at..).is_some_and(|s| s.starts_with(needle))
+}
+
+fn find_seq(src: &str, from: usize, needle: &str) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    src.get(from..)?.find(needle).map(|p| from + p)
+}
+
+fn mask_range(out: &mut [u8], from: usize, to: usize) {
+    let end = to.min(out.len());
+    if from >= end {
+        return;
+    }
+    for b in &mut out[from..end] {
+        if *b != b'\n' {
+            *b = b' ';
         }
-        i += 1;
     }
-    true
-}
-
-fn find_seq(chars: &[char], from: usize, needle: &str) -> Option<usize> {
-    let n = needle.chars().count();
-    if n == 0 || from >= chars.len() {
-        return None;
-    }
-    let last = chars.len().saturating_sub(n);
-    if from > last {
-        return None;
-    }
-    (from..=last).find(|&i| starts_with(chars, i, needle))
-}
-
-fn line_end(chars: &[char], from: usize) -> usize {
-    (from..chars.len())
-        .find(|&i| chars[i] == '\n')
-        .unwrap_or(chars.len())
 }
 
 /// Délimiteur de fin d'une chaîne brute : `"` + les `#` d'ouverture.
@@ -156,220 +150,52 @@ fn raw_close(open: &str) -> String {
     format!("{last}{}", "#".repeat(hashes))
 }
 
-/// Fin d'un littéral de caractère : `'x'` (3 caractères) ou `'\n'` (4).
-fn char_literal_end(chars: &[char], at: usize) -> Option<usize> {
-    if at + 2 >= chars.len() || chars[at + 1] == '\'' {
+/// Fin d'un littéral de caractère : `'x'` (3 octets) ou `'\n'` (4).
+fn char_literal_end(src: &str, at: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    if at + 2 >= bytes.len() || bytes[at + 1] == b'\'' {
         return None;
     }
-    if chars[at + 1] == '\\' {
-        // Séquence d'échappement : au plus 4 caractères au total.
-        if at + 3 < chars.len() && chars[at + 3] == '\'' {
+    if bytes[at + 1] == b'\\' {
+        if at + 3 < bytes.len() && bytes[at + 3] == b'\'' {
             return Some(at + 4);
         }
         return None;
     }
-    if chars[at + 2] == '\'' {
+    if bytes[at + 2] == b'\'' {
         return Some(at + 3);
     }
     None
 }
 
 /// Longueur d'ouverture et délimiteur de fermeture d'une chaîne brute Rust.
-fn rust_raw_string(chars: &[char], at: usize) -> Option<(usize, String)> {
+fn rust_raw_string(src: &str, at: usize) -> Option<(usize, String)> {
+    let bytes = src.as_bytes();
     let mut i = at + 1;
     let mut hashes = 0usize;
-    while i < chars.len() && chars[i] == '#' {
+    while i < bytes.len() && bytes[i] == b'#' {
         hashes += 1;
         i += 1;
     }
-    if i >= chars.len() || chars[i] != '"' {
+    if i >= bytes.len() || bytes[i] != b'"' {
         return None;
     }
     let close = format!("\"{}", "#".repeat(hashes));
     Some((i - at + 1, close))
 }
 
-// 0ass : repli portable (corps d'origine, inchangé) — utilisé si le chemin
-// assembleur n'est pas pris (autre architecture, build portable).
-#[cfg(not(target_arch = "x86_64"))]
-fn mask_range(out: &mut [char], from: usize, to: usize) {
-    let end = to.min(out.len());
-    if from >= end {
-        return;
-    }
-    for c in out[from..end].iter_mut() {
-        if *c != '\n' {
-            *c = ' ';
-        }
-    }
-}
-
-// 0ass : implémentation assembleur (x86_64), générée et mesurée.
-#[cfg(target_arch = "x86_64")]
-#[allow(improper_ctypes_definitions)]
-#[unsafe(naked)]
-extern "C" fn mask_range_0ass_asm(out: &mut [char], from: usize, to: usize) {
-    core::arch::naked_asm!(
-        "	pushq	%rsi",
-        "	movq	8(%rcx), %rax",
-        "	cmpq	%rax, %r8",
-        "	cmovbq	%r8, %rax",
-        "	cmpq	%rdx, %rax",
-        "	jbe	_0ass_mask_range_0ass_asm_BB0_26",
-        "	movq	(%rcx), %rcx",
-        "	leaq	(%rcx,%rdx,4), %r8",
-        "	notq	%rdx",
-        "	addq	%rax, %rdx",
-        "	movabsq	$4611686018427387903, %r9",
-        "	andq	%rdx, %r9",
-        "	cmpq	$7, %r9",
-        "	jae	_0ass_mask_range_0ass_asm_BB0_3",
-        "	movq	%r8, %rdx",
-        "	jmp	_0ass_mask_range_0ass_asm_BB0_22",
-        "_0ass_mask_range_0ass_asm_BB0_3:",
-        "	incq	%r9",
-        "	movq	%r9, %r10",
-        "	andq	$-8, %r10",
-        "	leaq	(%r8,%r10,4), %rdx",
-        "	xorl	%r11d, %r11d",
-        "	movdqa	_0ass_mask_range_0ass_asm_CPI0_0(%rip), %xmm0",
-        "	pcmpeqd	%xmm1, %xmm1",
-        "	jmp	_0ass_mask_range_0ass_asm_BB0_4",
-        "	.p2align	4",
-        "_0ass_mask_range_0ass_asm_BB0_20:",
-        "	addq	$8, %r11",
-        "	cmpq	%r11, %r10",
-        "	je	_0ass_mask_range_0ass_asm_BB0_21",
-        "_0ass_mask_range_0ass_asm_BB0_4:",
-        "	movdqu	(%r8,%r11,4), %xmm2",
-        "	pcmpeqd	%xmm0, %xmm2",
-        "	movd	%xmm2, %esi",
-        "	notl	%esi",
-        "	testb	$1, %sil",
-        "	jne	_0ass_mask_range_0ass_asm_BB0_5",
-        "	pxor	%xmm1, %xmm2",
-        "	pextrw	$2, %xmm2, %esi",
-        "	testb	$1, %sil",
-        "	jne	_0ass_mask_range_0ass_asm_BB0_7",
-        "_0ass_mask_range_0ass_asm_BB0_8:",
-        "	pextrw	$4, %xmm2, %esi",
-        "	testb	$1, %sil",
-        "	jne	_0ass_mask_range_0ass_asm_BB0_9",
-        "_0ass_mask_range_0ass_asm_BB0_10:",
-        "	pextrw	$6, %xmm2, %esi",
-        "	testb	$1, %sil",
-        "	je	_0ass_mask_range_0ass_asm_BB0_12",
-        "_0ass_mask_range_0ass_asm_BB0_11:",
-        "	movl	$32, 12(%r8,%r11,4)",
-        "_0ass_mask_range_0ass_asm_BB0_12:",
-        "	movdqu	16(%r8,%r11,4), %xmm2",
-        "	pcmpeqd	%xmm0, %xmm2",
-        "	movd	%xmm2, %esi",
-        "	notl	%esi",
-        "	testb	$1, %sil",
-        "	jne	_0ass_mask_range_0ass_asm_BB0_13",
-        "	pxor	%xmm1, %xmm2",
-        "	pextrw	$2, %xmm2, %esi",
-        "	testb	$1, %sil",
-        "	jne	_0ass_mask_range_0ass_asm_BB0_15",
-        "_0ass_mask_range_0ass_asm_BB0_16:",
-        "	pextrw	$4, %xmm2, %esi",
-        "	testb	$1, %sil",
-        "	jne	_0ass_mask_range_0ass_asm_BB0_17",
-        "_0ass_mask_range_0ass_asm_BB0_18:",
-        "	pextrw	$6, %xmm2, %esi",
-        "	testb	$1, %sil",
-        "	je	_0ass_mask_range_0ass_asm_BB0_20",
-        "	jmp	_0ass_mask_range_0ass_asm_BB0_19",
-        "	.p2align	4",
-        "_0ass_mask_range_0ass_asm_BB0_5:",
-        "	movl	$32, (%r8,%r11,4)",
-        "	pxor	%xmm1, %xmm2",
-        "	pextrw	$2, %xmm2, %esi",
-        "	testb	$1, %sil",
-        "	je	_0ass_mask_range_0ass_asm_BB0_8",
-        "_0ass_mask_range_0ass_asm_BB0_7:",
-        "	movl	$32, 4(%r8,%r11,4)",
-        "	pextrw	$4, %xmm2, %esi",
-        "	testb	$1, %sil",
-        "	je	_0ass_mask_range_0ass_asm_BB0_10",
-        "_0ass_mask_range_0ass_asm_BB0_9:",
-        "	movl	$32, 8(%r8,%r11,4)",
-        "	pextrw	$6, %xmm2, %esi",
-        "	testb	$1, %sil",
-        "	jne	_0ass_mask_range_0ass_asm_BB0_11",
-        "	jmp	_0ass_mask_range_0ass_asm_BB0_12",
-        "	.p2align	4",
-        "_0ass_mask_range_0ass_asm_BB0_13:",
-        "	movl	$32, 16(%r8,%r11,4)",
-        "	pxor	%xmm1, %xmm2",
-        "	pextrw	$2, %xmm2, %esi",
-        "	testb	$1, %sil",
-        "	je	_0ass_mask_range_0ass_asm_BB0_16",
-        "_0ass_mask_range_0ass_asm_BB0_15:",
-        "	movl	$32, 20(%r8,%r11,4)",
-        "	pextrw	$4, %xmm2, %esi",
-        "	testb	$1, %sil",
-        "	je	_0ass_mask_range_0ass_asm_BB0_18",
-        "_0ass_mask_range_0ass_asm_BB0_17:",
-        "	movl	$32, 24(%r8,%r11,4)",
-        "	pextrw	$6, %xmm2, %esi",
-        "	testb	$1, %sil",
-        "	je	_0ass_mask_range_0ass_asm_BB0_20",
-        "_0ass_mask_range_0ass_asm_BB0_19:",
-        "	movl	$32, 28(%r8,%r11,4)",
-        "	jmp	_0ass_mask_range_0ass_asm_BB0_20",
-        "_0ass_mask_range_0ass_asm_BB0_21:",
-        "	cmpq	%r10, %r9",
-        "	jne	_0ass_mask_range_0ass_asm_BB0_22",
-        "_0ass_mask_range_0ass_asm_BB0_26:",
-        "	popq	%rsi",
-        "	retq",
-        "_0ass_mask_range_0ass_asm_BB0_22:",
-        "	leaq	(%rcx,%rax,4), %rax",
-        "	jmp	_0ass_mask_range_0ass_asm_BB0_23",
-        "	.p2align	4",
-        "_0ass_mask_range_0ass_asm_BB0_25:",
-        "	addq	$4, %rdx",
-        "	cmpq	%rax, %rdx",
-        "	je	_0ass_mask_range_0ass_asm_BB0_26",
-        "_0ass_mask_range_0ass_asm_BB0_23:",
-        "	cmpl	$10, (%rdx)",
-        "	je	_0ass_mask_range_0ass_asm_BB0_25",
-        "	movl	$32, (%rdx)",
-        "	jmp	_0ass_mask_range_0ass_asm_BB0_25",
-        options(att_syntax),
-    );
-}
-
-// 0ass : données référencées (pool de constantes).
-#[cfg(target_arch = "x86_64")]
-core::arch::global_asm!(
-    ".section	.rdata,\"dr\"\n	.p2align	4\n_0ass_mask_range_0ass_asm_CPI0_0:\n	.long	10\n	.long	10\n	.long	10\n	.long	10\n.text\n"
-);
-
-// 0ass : wrapper — signature publique inchangée, le reste du programme compile.
-#[cfg(target_arch = "x86_64")]
-fn mask_range(out: &mut [char], from: usize, to: usize) {
-    mask_range_0ass_asm(out, from, to)
-}
-
-/// Remplace commentaires et contenus de chaînes par des espaces (les délimiteurs
-/// sont conservés, les offsets restent valides).
-// 0ass : repli portable (corps d'origine) pour les autres architectures.
-#[cfg(not(target_arch = "x86_64"))]
+/// Masque commentaires et contenus de chaînes par des espaces (octets).
 pub fn mask_source(src: &str, language: &LangProfile) -> String {
-    let chars: Vec<char> = src.chars().collect();
-    let mut out = chars.clone();
-    let n = chars.len();
+    let mut out = src.as_bytes().to_vec();
+    let n = src.len();
     let mut i = 0usize;
 
     while i < n {
-        let c = chars[i];
+        let c = out[i];
         if let Some((open, close)) = language.block_comment {
-            if starts_with(&chars, i, open) {
-                let start = i + open.chars().count();
-                let end = find_seq(&chars, start, close).unwrap_or(n);
+            if starts_with(src, i, open) {
+                let start = i + open.len();
+                let end = find_seq(src, start, close).unwrap_or(n);
                 mask_range(&mut out, i, end);
                 i = end;
                 continue;
@@ -377,8 +203,8 @@ pub fn mask_source(src: &str, language: &LangProfile) -> String {
         }
         let mut handled = false;
         for lc in language.line_comments {
-            if starts_with(&chars, i, lc) {
-                let end = line_end(&chars, i);
+            if starts_with(src, i, lc) {
+                let end = line_end_bytes(src, i);
                 mask_range(&mut out, i, end);
                 i = end;
                 handled = true;
@@ -388,10 +214,8 @@ pub fn mask_source(src: &str, language: &LangProfile) -> String {
         if handled {
             continue;
         }
-        // Littéral de caractère : `'x'` ou `'\n'`. En Rust, un `'` qui n'est
-        // pas suivi d'un caractère refermé est une durée de vie : on l'ignore.
-        if language.char_literals && c == '\'' {
-            if let Some(end) = char_literal_end(&chars, i) {
+        if language.char_literals && c == b'\'' {
+            if let Some(end) = char_literal_end(src, i) {
                 mask_range(&mut out, i, end);
                 i = end;
                 handled = true;
@@ -400,11 +224,10 @@ pub fn mask_source(src: &str, language: &LangProfile) -> String {
         if handled {
             continue;
         }
-        // Chaîne brute Rust : r"…", r#"…"#, r##"…"## (nombre de `#` libre).
-        if language.id == "rust" && c == 'r' {
-            if let Some((open_len, close)) = rust_raw_string(&chars, i) {
-                let end = find_seq(&chars, i + open_len, &close)
-                    .map(|p| p + close.chars().count())
+        if language.id == "rust" && c == b'r' {
+            if let Some((open_len, close)) = rust_raw_string(src, i) {
+                let end = find_seq(src, i + open_len, &close)
+                    .map(|p| p + close.len())
                     .unwrap_or(n);
                 mask_range(&mut out, i + open_len, end);
                 i = end;
@@ -415,12 +238,12 @@ pub fn mask_source(src: &str, language: &LangProfile) -> String {
             continue;
         }
         for open in language.raw_strings {
-            if starts_with(&chars, i, open) {
-                let start = i + open.chars().count();
+            if starts_with(src, i, open) {
+                let start = i + open.len();
                 let close = raw_close(open);
-                let end = find_seq(&chars, start, &close).map(|p| p + close.chars().count());
+                let end = find_seq(src, start, &close).map(|p| p + close.len());
                 let end = end.unwrap_or(n);
-                mask_range(&mut out, i + open.chars().count(), end);
+                mask_range(&mut out, i + open.len(), end);
                 i = end;
                 handled = true;
                 break;
@@ -430,17 +253,17 @@ pub fn mask_source(src: &str, language: &LangProfile) -> String {
             continue;
         }
         for (delim, escape) in language.strings {
-            if starts_with(&chars, i, delim) {
-                let dlen = delim.chars().count();
+            if starts_with(src, i, delim) {
+                let dlen = delim.len();
                 let start = i + dlen;
                 let mut j = start;
                 let mut end = n;
                 while j < n {
-                    if !escape.is_empty() && chars[j] == escape.chars().next().unwrap_or('\\') {
+                    if !escape.is_empty() && out[j] == escape.as_bytes()[0] {
                         j += 2;
                         continue;
                     }
-                    if starts_with(&chars, j, delim) {
+                    if starts_with(src, j, delim) {
                         end = j + dlen;
                         break;
                     }
@@ -458,865 +281,33 @@ pub fn mask_source(src: &str, language: &LangProfile) -> String {
         i += 1;
     }
 
-    out.into_iter().collect()
+    String::from_utf8(out).expect("masked source must stay valid UTF-8")
 }
 
-// 0ass : repli conservé, compilé ici mais jamais exécuté — il garde en vie
-// les symboles appelés par l'assembleur (dépendances, monomorphisations).
-#[cfg(target_arch = "x86_64")]
-#[allow(dead_code)]
-pub fn mask_source_portable(src: &str, language: &LangProfile) -> String {
-    let chars: Vec<char> = src.chars().collect();
-    let mut out = chars.clone();
-    let n = chars.len();
-    let mut i = 0usize;
+#[cfg(test)]
+mod mask_bytes_tests {
+    use super::*;
+    use crate::lang::by_extension;
 
-    while i < n {
-        let c = chars[i];
-        if let Some((open, close)) = language.block_comment {
-            if starts_with(&chars, i, open) {
-                let start = i + open.chars().count();
-                let end = find_seq(&chars, start, close).unwrap_or(n);
-                mask_range(&mut out, i, end);
-                i = end;
-                continue;
-            }
-        }
-        let mut handled = false;
-        for lc in language.line_comments {
-            if starts_with(&chars, i, lc) {
-                let end = line_end(&chars, i);
-                mask_range(&mut out, i, end);
-                i = end;
-                handled = true;
-                break;
-            }
-        }
-        if handled {
-            continue;
-        }
-        // Littéral de caractère : `'x'` ou `'\n'`. En Rust, un `'` qui n'est
-        // pas suivi d'un caractère refermé est une durée de vie : on l'ignore.
-        if language.char_literals && c == '\'' {
-            if let Some(end) = char_literal_end(&chars, i) {
-                mask_range(&mut out, i, end);
-                i = end;
-                handled = true;
-            }
-        }
-        if handled {
-            continue;
-        }
-        // Chaîne brute Rust : r"…", r#"…"#, r##"…"## (nombre de `#` libre).
-        if language.id == "rust" && c == 'r' {
-            if let Some((open_len, close)) = rust_raw_string(&chars, i) {
-                let end = find_seq(&chars, i + open_len, &close)
-                    .map(|p| p + close.chars().count())
-                    .unwrap_or(n);
-                mask_range(&mut out, i + open_len, end);
-                i = end;
-                handled = true;
-            }
-        }
-        if handled {
-            continue;
-        }
-        for open in language.raw_strings {
-            if starts_with(&chars, i, open) {
-                let start = i + open.chars().count();
-                let close = raw_close(open);
-                let end = find_seq(&chars, start, &close).map(|p| p + close.chars().count());
-                let end = end.unwrap_or(n);
-                mask_range(&mut out, i + open.chars().count(), end);
-                i = end;
-                handled = true;
-                break;
-            }
-        }
-        if handled {
-            continue;
-        }
-        for (delim, escape) in language.strings {
-            if starts_with(&chars, i, delim) {
-                let dlen = delim.chars().count();
-                let start = i + dlen;
-                let mut j = start;
-                let mut end = n;
-                while j < n {
-                    if !escape.is_empty() && chars[j] == escape.chars().next().unwrap_or('\\') {
-                        j += 2;
-                        continue;
-                    }
-                    if starts_with(&chars, j, delim) {
-                        end = j + dlen;
-                        break;
-                    }
-                    j += 1;
-                }
-                mask_range(&mut out, start, end.saturating_sub(dlen));
-                i = end.min(n);
-                handled = true;
-                break;
-            }
-        }
-        if handled {
-            continue;
-        }
-        i += 1;
+    #[test]
+    fn masks_comments_and_strings_without_moving_offsets() {
+        let src = "fn f() {\n    // fn fake() {}\n    let s = \"fn fake2() {}\";\n    /* fn fake3() {} */\n}\n";
+        let masked = mask_source(src, by_extension("rs").unwrap());
+        assert_eq!(masked.len(), src.len());
+        assert!(!masked.contains("fake"));
+        assert!(masked.contains("fn f()"));
     }
 
-    out.into_iter().collect()
-}
-
-// 0ass : implémentation assembleur (x86_64), générée et mesurée.
-#[cfg(target_arch = "x86_64")]
-#[allow(improper_ctypes_definitions)]
-#[unsafe(naked)]
-extern "C" fn mask_source_0ass_asm(src: &str, language: &LangProfile) -> String {
-    core::arch::naked_asm!(
-        "_0ass_mask_source_0ass_asm_func_begin146:",
-        "	pushq	%r15",
-        "	pushq	%r14",
-        "	pushq	%r13",
-        "	pushq	%r12",
-        "	pushq	%rsi",
-        "	pushq	%rdi",
-        "	pushq	%rbp",
-        "	pushq	%rbx",
-        "	subq	$264, %rsp",
-        "	movq	%r8, %rdi",
-        "	movq	%rcx, %rbx",
-        "	movq	(%rdx), %rax",
-        "	movq	8(%rdx), %r8",
-        "	addq	%rax, %r8",
-        "_0ass_mask_source_0ass_asm_tmp3430:",
-        "	leaq	240(%rsp), %rcx",
-        "	movq	%rax, %rdx",
-        "	callq	mask_source_0ass_asm_shim_from_iter_chars",
-        "_0ass_mask_source_0ass_asm_tmp3431:",
-        "	movq	248(%rsp), %rsi",
-        "	movq	256(%rsp), %r15",
-        "	testq	%r15, %r15",
-        "	je	_0ass_mask_source_0ass_asm_BB348_2",
-        "	movq	%rbx, 144(%rsp)",
-        "	leaq	(,%r15,4), %rbx",
-        "	callq	_RNvCs5WqGp7zLRnA_7___rustc35___rust_no_alloc_shim_is_unstable_v2",
-        "	movl	$4, %edx",
-        "	movq	%rbx, %rcx",
-        "	callq	_RNvCs5WqGp7zLRnA_7___rustc12___rust_alloc",
-        "	testq	%rax, %rax",
-        "	je	_0ass_mask_source_0ass_asm_BB348_8",
-        "	movq	%rax, %r14",
-        "	movq	%rax, %rcx",
-        "	movq	%rsi, %rdx",
-        "	movq	%rbx, 96(%rsp)",
-        "	movq	%rbx, %r8",
-        "	callq	memcpy",
-        "	movq	(%rdi), %rax",
-        "	movq	%rax, 112(%rsp)",
-        "	movq	8(%rdi), %rax",
-        "	movq	%rax, 120(%rsp)",
-        "	movq	16(%rdi), %rax",
-        "	movq	%rax, 176(%rsp)",
-        "	movq	24(%rdi), %rax",
-        "	movq	%rax, 168(%rsp)",
-        "	movq	80(%rdi), %rax",
-        "	movq	88(%rdi), %rcx",
-        "	movq	%rcx, 208(%rsp)",
-        "	shlq	$4, %rcx",
-        "	movq	%rax, 192(%rsp)",
-        "	addq	%rax, %rcx",
-        "	movq	%rcx, 232(%rsp)",
-        "	movzbl	209(%rdi), %eax",
-        "	movb	%al, 47(%rsp)",
-        "	movq	40(%rdi), %rax",
-        "	movq	%rax, 200(%rsp)",
-        "	movq	32(%rdi), %rax",
-        "	movq	%rax, 152(%rsp)",
-        "	movq	112(%rdi), %r13",
-        "	movq	120(%rdi), %rax",
-        "	movq	%rax, 184(%rsp)",
-        "	shlq	$4, %rax",
-        "	movq	%rax, 224(%rsp)",
-        "	movq	96(%rdi), %rax",
-        "	movq	%rax, 104(%rsp)",
-        "	movq	104(%rdi), %rax",
-        "	movq	%rax, 160(%rsp)",
-        "	shlq	$5, %rax",
-        "	movq	%rax, 216(%rsp)",
-        "	xorl	%ebp, %ebp",
-        "	movq	%r14, 48(%rsp)",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_18",
-        "	.p2align	4",
-        "_0ass_mask_source_0ass_asm_BB348_113:",
-        "	incq	%rbp",
-        "	movq	%rbp, %rdi",
-        "_0ass_mask_source_0ass_asm_BB348_114:",
-        "	movq	%rdi, %rbp",
-        "	cmpq	%r15, %rdi",
-        "	jae	_0ass_mask_source_0ass_asm_BB348_115",
-        "_0ass_mask_source_0ass_asm_BB348_18:",
-        "	movl	(%rsi,%rbp,4), %eax",
-        "	movl	%eax, 56(%rsp)",
-        "	cmpq	$0, 112(%rsp)",
-        "	je	_0ass_mask_source_0ass_asm_BB348_21",
-        "_0ass_mask_source_0ass_asm_tmp3433:",
-        "	movq	120(%rsp), %rax",
-        "	movq	%rax, 32(%rsp)",
-        "	movq	%rsi, %rcx",
-        "	movq	%r15, %rdx",
-        "	movq	%rbp, %r8",
-        "	movq	112(%rsp), %r9",
-        "	callq	mask_source_0ass_asm_shim_starts_with",
-        "_0ass_mask_source_0ass_asm_tmp3434:",
-        "	testb	%al, %al",
-        "	je	_0ass_mask_source_0ass_asm_BB348_21",
-        "	movq	120(%rsp), %rdx",
-        "	cmpq	$32, %rdx",
-        "	jae	_0ass_mask_source_0ass_asm_BB348_28",
-        "_0ass_mask_source_0ass_asm_tmp3437:",
-        "	movq	112(%rsp), %rcx",
-        "	callq	_RNvNtNtCshMZDxP1FGp6_4core3str5count23char_count_general_case",
-        "_0ass_mask_source_0ass_asm_tmp3438:",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_30",
-        "	.p2align	4",
-        "_0ass_mask_source_0ass_asm_BB348_21:",
-        "	cmpq	$0, 208(%rsp)",
-        "	je	_0ass_mask_source_0ass_asm_BB348_36",
-        "	leaq	(%rsi,%rbp,4), %rdi",
-        "	movq	192(%rsp), %rbx",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_23",
-        "	.p2align	4",
-        "_0ass_mask_source_0ass_asm_BB348_34:",
-        "	testl	%r12d, %r12d",
-        "	je	_0ass_mask_source_0ass_asm_BB348_54",
-        "_0ass_mask_source_0ass_asm_BB348_35:",
-        "	addq	$16, %rbx",
-        "	cmpq	232(%rsp), %rbx",
-        "	je	_0ass_mask_source_0ass_asm_BB348_36",
-        "_0ass_mask_source_0ass_asm_BB348_23:",
-        "	movq	(%rbx), %rdx",
-        "	movq	8(%rbx), %r8",
-        "	addq	%rdx, %r8",
-        "_0ass_mask_source_0ass_asm_tmp3441:",
-        "	leaq	64(%rsp), %rcx",
-        "	callq	mask_source_0ass_asm_shim_from_iter_chars",
-        "_0ass_mask_source_0ass_asm_tmp3442:",
-        "	movq	80(%rsp), %r8",
-        "	leaq	(%r8,%rbp), %rax",
-        "	cmpq	%r15, %rax",
-        "	jbe	_0ass_mask_source_0ass_asm_BB348_32",
-        "	movq	64(%rsp), %rdx",
-        "	testq	%rdx, %rdx",
-        "	je	_0ass_mask_source_0ass_asm_BB348_35",
-        "	movq	72(%rsp), %rcx",
-        "	shlq	$2, %rdx",
-        "	movl	$4, %r8d",
-        "	callq	_RNvCs5WqGp7zLRnA_7___rustc14___rust_dealloc",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_35",
-        "	.p2align	4",
-        "_0ass_mask_source_0ass_asm_BB348_32:",
-        "	movq	72(%rsp), %r14",
-        "	shlq	$2, %r8",
-        "	movq	%rdi, %rcx",
-        "	movq	%r14, %rdx",
-        "	callq	memcmp",
-        "	movl	%eax, %r12d",
-        "	movq	64(%rsp), %rdx",
-        "	testq	%rdx, %rdx",
-        "	je	_0ass_mask_source_0ass_asm_BB348_34",
-        "	shlq	$2, %rdx",
-        "	movl	$4, %r8d",
-        "	movq	%r14, %rcx",
-        "	callq	_RNvCs5WqGp7zLRnA_7___rustc14___rust_dealloc",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_34",
-        "	.p2align	4",
-        "_0ass_mask_source_0ass_asm_BB348_36:",
-        "	cmpl	$39, 56(%rsp)",
-        "	jne	_0ass_mask_source_0ass_asm_BB348_43",
-        "	cmpb	$0, 47(%rsp)",
-        "	je	_0ass_mask_source_0ass_asm_BB348_43",
-        "	leaq	2(%rbp), %rax",
-        "	cmpq	%r15, %rax",
-        "	jae	_0ass_mask_source_0ass_asm_BB348_43",
-        "	movl	4(%rsi,%rbp,4), %ecx",
-        "	cmpl	$39, %ecx",
-        "	je	_0ass_mask_source_0ass_asm_BB348_43",
-        "	movl	$3, %edi",
-        "	cmpl	$92, %ecx",
-        "	jne	_0ass_mask_source_0ass_asm_BB348_42",
-        "	leaq	3(%rbp), %rax",
-        "	movl	$4, %edi",
-        "	cmpq	%r15, %rax",
-        "	jae	_0ass_mask_source_0ass_asm_BB348_43",
-        "_0ass_mask_source_0ass_asm_BB348_42:",
-        "	cmpl	$39, (%rsi,%rax,4)",
-        "	jne	_0ass_mask_source_0ass_asm_BB348_43",
-        "	addq	%rbp, %rdi",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_57",
-        "	.p2align	4",
-        "_0ass_mask_source_0ass_asm_BB348_43:",
-        "	cmpq	$4, 200(%rsp)",
-        "	jne	_0ass_mask_source_0ass_asm_BB348_67",
-        "	xorl	%eax, %eax",
-        "	movq	152(%rsp), %rcx",
-        "	cmpl	$1953723762, (%rcx)",
-        "	setne	%cl",
-        "	cmpl	$114, 56(%rsp)",
-        "	jne	_0ass_mask_source_0ass_asm_BB348_67",
-        "	movb	%cl, %al",
-        "	testl	%eax, %eax",
-        "	jne	_0ass_mask_source_0ass_asm_BB348_67",
-        "_0ass_mask_source_0ass_asm_tmp3444:",
-        "	leaq	64(%rsp), %rcx",
-        "	movq	%rsi, %rdx",
-        "	movq	%r15, %r8",
-        "	movq	%rbp, %r9",
-        "	callq	mask_source_0ass_asm_shim_rust_raw_string",
-        "_0ass_mask_source_0ass_asm_tmp3445:",
-        "	movq	72(%rsp), %rbx",
-        "	cmpq	$-1, %rbx",
-        "	je	_0ass_mask_source_0ass_asm_BB348_67",
-        "	movq	80(%rsp), %r9",
-        "	movq	88(%rsp), %r14",
-        "	addq	64(%rsp), %rbp",
-        "_0ass_mask_source_0ass_asm_tmp3446:",
-        "	movq	%r14, 32(%rsp)",
-        "	movq	%rsi, %rcx",
-        "	movq	%r15, %rdx",
-        "	movq	%rbp, %r8",
-        "	movq	%r9, 56(%rsp)",
-        "	callq	mask_source_0ass_asm_shim_find_seq",
-        "_0ass_mask_source_0ass_asm_tmp3447:",
-        "	movq	%r15, %rdi",
-        "	cmpq	$1, %rax",
-        "	jne	_0ass_mask_source_0ass_asm_BB348_65",
-        "	movq	%rdx, %r12",
-        "	cmpq	$32, %r14",
-        "	jae	_0ass_mask_source_0ass_asm_BB348_51",
-        "_0ass_mask_source_0ass_asm_tmp3450:",
-        "	movq	56(%rsp), %rcx",
-        "	movq	%r14, %rdx",
-        "	callq	_RNvNtNtCshMZDxP1FGp6_4core3str5count23char_count_general_case",
-        "_0ass_mask_source_0ass_asm_tmp3451:",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_64",
-        "	.p2align	4",
-        "_0ass_mask_source_0ass_asm_BB348_67:",
-        "	cmpq	$0, 184(%rsp)",
-        "	je	_0ass_mask_source_0ass_asm_BB348_72",
-        "	xorl	%r14d, %r14d",
-        "	.p2align	4",
-        "_0ass_mask_source_0ass_asm_BB348_69:",
-        "	movq	(%r13,%r14), %r9",
-        "	movq	8(%r13,%r14), %rax",
-        "_0ass_mask_source_0ass_asm_tmp3453:",
-        "	movq	%rax, 32(%rsp)",
-        "	movq	%rsi, %rcx",
-        "	movq	%r15, %rdx",
-        "	movq	%rbp, %r8",
-        "	callq	mask_source_0ass_asm_shim_starts_with",
-        "_0ass_mask_source_0ass_asm_tmp3454:",
-        "	testb	%al, %al",
-        "	jne	_0ass_mask_source_0ass_asm_BB348_74",
-        "	addq	$16, %r14",
-        "	cmpq	%r14, 224(%rsp)",
-        "	jne	_0ass_mask_source_0ass_asm_BB348_69",
-        "_0ass_mask_source_0ass_asm_BB348_72:",
-        "	cmpq	$0, 160(%rsp)",
-        "	je	_0ass_mask_source_0ass_asm_BB348_113",
-        "	xorl	%r12d, %r12d",
-        "	.p2align	4",
-        "_0ass_mask_source_0ass_asm_BB348_92:",
-        "	movq	104(%rsp), %rax",
-        "	movq	(%rax,%r12), %r9",
-        "	movq	8(%rax,%r12), %rax",
-        "_0ass_mask_source_0ass_asm_tmp3473:",
-        "	movq	%rax, 32(%rsp)",
-        "	movq	%rsi, %rcx",
-        "	movq	%r15, %rdx",
-        "	movq	%rbp, %r8",
-        "	callq	mask_source_0ass_asm_shim_starts_with",
-        "_0ass_mask_source_0ass_asm_tmp3474:",
-        "	testb	%al, %al",
-        "	jne	_0ass_mask_source_0ass_asm_BB348_94",
-        "	addq	$32, %r12",
-        "	cmpq	%r12, 216(%rsp)",
-        "	jne	_0ass_mask_source_0ass_asm_BB348_92",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_113",
-        "_0ass_mask_source_0ass_asm_BB348_28:",
-        "_0ass_mask_source_0ass_asm_tmp3435:",
-        "	movq	112(%rsp), %rcx",
-        "	callq	_RNvNtNtCshMZDxP1FGp6_4core3str5count14do_count_chars",
-        "_0ass_mask_source_0ass_asm_tmp3436:",
-        "_0ass_mask_source_0ass_asm_BB348_30:",
-        "	addq	%rbp, %rax",
-        "_0ass_mask_source_0ass_asm_tmp3439:",
-        "	movq	168(%rsp), %rcx",
-        "	movq	%rcx, 32(%rsp)",
-        "	movq	%rsi, %rcx",
-        "	movq	%r15, %rdx",
-        "	movq	%rax, %r8",
-        "	movq	176(%rsp), %r9",
-        "	callq	mask_source_0ass_asm_shim_find_seq",
-        "_0ass_mask_source_0ass_asm_tmp3440:",
-        "	movq	%rdx, %rdi",
-        "	testb	$1, %al",
-        "	cmoveq	%r15, %rdi",
-        "_0ass_mask_source_0ass_asm_BB348_57:",
-        "	movq	48(%rsp), %rax",
-        "	movq	%rax, 64(%rsp)",
-        "	movq	%r15, 72(%rsp)",
-        "	leaq	64(%rsp), %rcx",
-        "	movq	%rbp, %rdx",
-        "	movq	%rdi, %r8",
-        "	callq	mask_source_0ass_asm_shim_mask_range",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_114",
-        "_0ass_mask_source_0ass_asm_BB348_54:",
-        "	movq	%rbp, %rax",
-        "	movq	%r15, %rdi",
-        "	cmpq	%r15, %rbp",
-        "	je	_0ass_mask_source_0ass_asm_BB348_57",
-        "	.p2align	4",
-        "_0ass_mask_source_0ass_asm_BB348_55:",
-        "	cmpl	$10, (%rsi,%rax,4)",
-        "	je	_0ass_mask_source_0ass_asm_BB348_56",
-        "	incq	%rax",
-        "	cmpq	%rax, %r15",
-        "	jne	_0ass_mask_source_0ass_asm_BB348_55",
-        "	movq	%r15, %rdi",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_57",
-        "_0ass_mask_source_0ass_asm_BB348_74:",
-        "	movq	(%r13,%r14), %rcx",
-        "	movq	8(%r13,%r14), %rdx",
-        "	cmpq	$32, %rdx",
-        "	jae	_0ass_mask_source_0ass_asm_BB348_75",
-        "_0ass_mask_source_0ass_asm_tmp3458:",
-        "	callq	_RNvNtNtCshMZDxP1FGp6_4core3str5count23char_count_general_case",
-        "_0ass_mask_source_0ass_asm_tmp3459:",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_77",
-        "_0ass_mask_source_0ass_asm_BB348_94:",
-        "	movq	104(%rsp), %rax",
-        "	movq	(%rax,%r12), %rcx",
-        "	movq	8(%rax,%r12), %rdx",
-        "	cmpq	$32, %rdx",
-        "	jae	_0ass_mask_source_0ass_asm_BB348_95",
-        "_0ass_mask_source_0ass_asm_tmp3478:",
-        "	callq	_RNvNtNtCshMZDxP1FGp6_4core3str5count23char_count_general_case",
-        "_0ass_mask_source_0ass_asm_tmp3479:",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_97",
-        "_0ass_mask_source_0ass_asm_BB348_75:",
-        "_0ass_mask_source_0ass_asm_tmp3456:",
-        "	callq	_RNvNtNtCshMZDxP1FGp6_4core3str5count14do_count_chars",
-        "_0ass_mask_source_0ass_asm_tmp3457:",
-        "_0ass_mask_source_0ass_asm_BB348_77:",
-        "	movq	%rax, %rdi",
-        "	movq	(%r13,%r14), %rdx",
-        "	movq	8(%r13,%r14), %r8",
-        "_0ass_mask_source_0ass_asm_tmp3460:",
-        "	leaq	64(%rsp), %rcx",
-        "	callq	mask_source_0ass_asm_shim_raw_close",
-        "_0ass_mask_source_0ass_asm_tmp3461:",
-        "	addq	%rbp, %rdi",
-        "	movq	72(%rsp), %r9",
-        "	movq	80(%rsp), %r12",
-        "_0ass_mask_source_0ass_asm_tmp3462:",
-        "	movq	%r12, 32(%rsp)",
-        "	movq	%rsi, %rcx",
-        "	movq	%r15, %rdx",
-        "	movq	%rdi, %r8",
-        "	movq	%r9, %rbx",
-        "	callq	mask_source_0ass_asm_shim_find_seq",
-        "_0ass_mask_source_0ass_asm_tmp3463:",
-        "	movq	%rdx, 56(%rsp)",
-        "	movq	%r15, %rdi",
-        "	cmpq	$1, %rax",
-        "	jne	_0ass_mask_source_0ass_asm_BB348_83",
-        "	cmpq	$32, %r12",
-        "	jae	_0ass_mask_source_0ass_asm_BB348_81",
-        "_0ass_mask_source_0ass_asm_tmp3466:",
-        "	movq	%rbx, %rcx",
-        "	movq	%r12, %rdx",
-        "	callq	_RNvNtNtCshMZDxP1FGp6_4core3str5count23char_count_general_case",
-        "_0ass_mask_source_0ass_asm_tmp3467:",
-        "	movq	56(%rsp), %rdi",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_82",
-        "_0ass_mask_source_0ass_asm_BB348_95:",
-        "_0ass_mask_source_0ass_asm_tmp3476:",
-        "	callq	_RNvNtNtCshMZDxP1FGp6_4core3str5count14do_count_chars",
-        "_0ass_mask_source_0ass_asm_tmp3477:",
-        "_0ass_mask_source_0ass_asm_BB348_97:",
-        "	movq	%rax, %r14",
-        "	addq	%rax, %rbp",
-        "	movq	%r15, %rdi",
-        "	cmpq	%r15, %rbp",
-        "	jae	_0ass_mask_source_0ass_asm_BB348_112",
-        "	movq	%rbp, %rdi",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_99",
-        "	.p2align	4",
-        "_0ass_mask_source_0ass_asm_BB348_110:",
-        "	addq	%rcx, %rdi",
-        "	cmpq	%r15, %rdi",
-        "	jae	_0ass_mask_source_0ass_asm_BB348_111",
-        "_0ass_mask_source_0ass_asm_BB348_99:",
-        "	movq	104(%rsp), %rax",
-        "	cmpq	$0, 24(%rax,%r12)",
-        "	je	_0ass_mask_source_0ass_asm_BB348_100",
-        "	movq	104(%rsp), %rax",
-        "	movq	16(%rax,%r12), %rdx",
-        "	movzbl	(%rdx), %eax",
-        "	testb	%al, %al",
-        "	jns	_0ass_mask_source_0ass_asm_BB348_109",
-        "	movl	%eax, %ecx",
-        "	andl	$31, %ecx",
-        "	movzbl	1(%rdx), %r9d",
-        "	andl	$63, %r9d",
-        "	cmpb	$-33, %al",
-        "	jbe	_0ass_mask_source_0ass_asm_BB348_105",
-        "	movzbl	2(%rdx), %r8d",
-        "	shll	$6, %r9d",
-        "	andl	$63, %r8d",
-        "	orl	%r9d, %r8d",
-        "	cmpb	$-16, %al",
-        "	jb	_0ass_mask_source_0ass_asm_BB348_107",
-        "	movzbl	3(%rdx), %eax",
-        "	andl	$7, %ecx",
-        "	shll	$18, %ecx",
-        "	shll	$6, %r8d",
-        "	andl	$63, %eax",
-        "	orl	%r8d, %eax",
-        "	orl	%ecx, %eax",
-        "	movl	$2, %ecx",
-        "	cmpl	%eax, (%rsi,%rdi,4)",
-        "	je	_0ass_mask_source_0ass_asm_BB348_110",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_100",
-        "_0ass_mask_source_0ass_asm_BB348_105:",
-        "	shll	$6, %ecx",
-        "	orl	%r9d, %ecx",
-        "	movl	%ecx, %eax",
-        "	.p2align	4",
-        "_0ass_mask_source_0ass_asm_BB348_109:",
-        "	movl	$2, %ecx",
-        "	cmpl	%eax, (%rsi,%rdi,4)",
-        "	je	_0ass_mask_source_0ass_asm_BB348_110",
-        "_0ass_mask_source_0ass_asm_BB348_100:",
-        "	movq	104(%rsp), %rax",
-        "	movq	(%rax,%r12), %r9",
-        "	movq	8(%rax,%r12), %rax",
-        "_0ass_mask_source_0ass_asm_tmp3481:",
-        "	movq	%rax, 32(%rsp)",
-        "	movq	%rsi, %rcx",
-        "	movq	%r15, %rdx",
-        "	movq	%rdi, %r8",
-        "	callq	mask_source_0ass_asm_shim_starts_with",
-        "_0ass_mask_source_0ass_asm_tmp3482:",
-        "	movl	$1, %ecx",
-        "	testb	%al, %al",
-        "	je	_0ass_mask_source_0ass_asm_BB348_110",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_102",
-        "_0ass_mask_source_0ass_asm_BB348_107:",
-        "	shll	$12, %ecx",
-        "	orl	%ecx, %r8d",
-        "	movl	%r8d, %eax",
-        "	movl	$2, %ecx",
-        "	cmpl	%eax, (%rsi,%rdi,4)",
-        "	je	_0ass_mask_source_0ass_asm_BB348_110",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_100",
-        "_0ass_mask_source_0ass_asm_BB348_56:",
-        "	movq	%rax, %rdi",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_57",
-        "_0ass_mask_source_0ass_asm_BB348_81:",
-        "_0ass_mask_source_0ass_asm_tmp3464:",
-        "	movq	%rbx, %rcx",
-        "	movq	%r12, %rdx",
-        "	callq	_RNvNtNtCshMZDxP1FGp6_4core3str5count14do_count_chars",
-        "_0ass_mask_source_0ass_asm_tmp3465:",
-        "	movq	56(%rsp), %rdi",
-        "_0ass_mask_source_0ass_asm_BB348_82:",
-        "	addq	%rax, %rdi",
-        "_0ass_mask_source_0ass_asm_BB348_83:",
-        "	movq	(%r13,%r14), %rcx",
-        "	movq	8(%r13,%r14), %rdx",
-        "	cmpq	$32, %rdx",
-        "	jae	_0ass_mask_source_0ass_asm_BB348_84",
-        "_0ass_mask_source_0ass_asm_tmp3470:",
-        "	callq	_RNvNtNtCshMZDxP1FGp6_4core3str5count23char_count_general_case",
-        "_0ass_mask_source_0ass_asm_tmp3471:",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_89",
-        "_0ass_mask_source_0ass_asm_BB348_84:",
-        "_0ass_mask_source_0ass_asm_tmp3468:",
-        "	callq	_RNvNtNtCshMZDxP1FGp6_4core3str5count14do_count_chars",
-        "_0ass_mask_source_0ass_asm_tmp3469:",
-        "_0ass_mask_source_0ass_asm_BB348_89:",
-        "	addq	%rbp, %rax",
-        "	movq	48(%rsp), %rcx",
-        "	movq	%rcx, 128(%rsp)",
-        "	movq	%r15, 136(%rsp)",
-        "	leaq	128(%rsp), %rcx",
-        "	movq	%rax, %rdx",
-        "	movq	%rdi, %r8",
-        "	callq	mask_source_0ass_asm_shim_mask_range",
-        "	movq	64(%rsp), %rdx",
-        "	testq	%rdx, %rdx",
-        "	je	_0ass_mask_source_0ass_asm_BB348_114",
-        "	movl	$1, %r8d",
-        "	movq	%rbx, %rcx",
-        "	callq	_RNvCs5WqGp7zLRnA_7___rustc14___rust_dealloc",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_114",
-        "_0ass_mask_source_0ass_asm_BB348_111:",
-        "	movq	%r15, %rdi",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_112",
-        "_0ass_mask_source_0ass_asm_BB348_51:",
-        "_0ass_mask_source_0ass_asm_tmp3448:",
-        "	movq	56(%rsp), %rcx",
-        "	movq	%r14, %rdx",
-        "	callq	_RNvNtNtCshMZDxP1FGp6_4core3str5count14do_count_chars",
-        "_0ass_mask_source_0ass_asm_tmp3449:",
-        "_0ass_mask_source_0ass_asm_BB348_64:",
-        "	addq	%rax, %r12",
-        "	movq	%r12, %rdi",
-        "_0ass_mask_source_0ass_asm_BB348_65:",
-        "	movq	48(%rsp), %rax",
-        "	movq	%rax, 128(%rsp)",
-        "	movq	%r15, 136(%rsp)",
-        "	leaq	128(%rsp), %rcx",
-        "	movq	%rbp, %rdx",
-        "	movq	%rdi, %r8",
-        "	callq	mask_source_0ass_asm_shim_mask_range",
-        "	testq	%rbx, %rbx",
-        "	je	_0ass_mask_source_0ass_asm_BB348_114",
-        "	movl	$1, %r8d",
-        "	movq	56(%rsp), %rcx",
-        "	movq	%rbx, %rdx",
-        "	callq	_RNvCs5WqGp7zLRnA_7___rustc14___rust_dealloc",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_114",
-        "_0ass_mask_source_0ass_asm_BB348_102:",
-        "	addq	%r14, %rdi",
-        "_0ass_mask_source_0ass_asm_BB348_112:",
-        "	movq	%rdi, %rax",
-        "	subq	%r14, %rax",
-        "	movl	$0, %r8d",
-        "	cmovaeq	%rax, %r8",
-        "	movq	48(%rsp), %rax",
-        "	movq	%rax, 64(%rsp)",
-        "	movq	%r15, 72(%rsp)",
-        "	leaq	64(%rsp), %rcx",
-        "	movq	%rbp, %rdx",
-        "	callq	mask_source_0ass_asm_shim_mask_range",
-        "	cmpq	%r15, %rdi",
-        "	cmovaeq	%r15, %rdi",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_114",
-        "_0ass_mask_source_0ass_asm_BB348_115:",
-        "	movq	48(%rsp), %rcx",
-        "	movq	144(%rsp), %rbx",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_3",
-        "_0ass_mask_source_0ass_asm_BB348_2:",
-        "	movl	$4, %ecx",
-        "_0ass_mask_source_0ass_asm_BB348_3:",
-        "	leaq	(%rcx,%r15,4), %rax",
-        "	movq	%rcx, 64(%rsp)",
-        "	movq	%r15, 80(%rsp)",
-        "	movq	%rcx, 72(%rsp)",
-        "	movq	%rax, 88(%rsp)",
-        "_0ass_mask_source_0ass_asm_tmp3486:",
-        "	leaq	64(%rsp), %rdx",
-        "	movq	%rbx, %rcx",
-        "	callq	mask_source_0ass_asm_shim_string_from_iter_chars",
-        "_0ass_mask_source_0ass_asm_tmp3487:",
-        "	movq	240(%rsp), %rdx",
-        "	testq	%rdx, %rdx",
-        "	je	_0ass_mask_source_0ass_asm_BB348_6",
-        "	shlq	$2, %rdx",
-        "	movl	$4, %r8d",
-        "	movq	%rsi, %rcx",
-        "	callq	_RNvCs5WqGp7zLRnA_7___rustc14___rust_dealloc",
-        "_0ass_mask_source_0ass_asm_BB348_6:",
-        "	movq	%rbx, %rax",
-        "	addq	$264, %rsp",
-        "	popq	%rbx",
-        "	popq	%rbp",
-        "	popq	%rdi",
-        "	popq	%rsi",
-        "	popq	%r12",
-        "	popq	%r13",
-        "	popq	%r14",
-        "	popq	%r15",
-        "	retq",
-        "_0ass_mask_source_0ass_asm_BB348_8:",
-        "_0ass_mask_source_0ass_asm_tmp3484:",
-        "	movl	$4, %ecx",
-        "	movq	%rbx, %rdx",
-        "	callq	_RNvNtCs7O965yhFJjN_5alloc7raw_vec12handle_error",
-        "_0ass_mask_source_0ass_asm_tmp3485:",
-        "	ud2",
-        "_0ass_mask_source_0ass_asm_BB348_116:",
-        "_0ass_mask_source_0ass_asm_tmp3432:",
-        "	callq	mask_source_0ass_asm_shim_panic_cannot_unwind",
-        "	ud2",
-        "_0ass_mask_source_0ass_asm_BB348_16:",
-        "_0ass_mask_source_0ass_asm_tmp3488:",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_62",
-        "_0ass_mask_source_0ass_asm_BB348_59:",
-        "_0ass_mask_source_0ass_asm_tmp3452:",
-        "	testq	%rbx, %rbx",
-        "	movq	96(%rsp), %rdi",
-        "	movq	48(%rsp), %rcx",
-        "	je	_0ass_mask_source_0ass_asm_BB348_61",
-        "	movq	%rbx, %rdx",
-        "	movl	$1, %r8d",
-        "	movq	%rcx, %rbx",
-        "	movq	56(%rsp), %rcx",
-        "	callq	_RNvCs5WqGp7zLRnA_7___rustc14___rust_dealloc",
-        "	movq	%rbx, %rcx",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_61",
-        "_0ass_mask_source_0ass_asm_BB348_85:",
-        "_0ass_mask_source_0ass_asm_tmp3472:",
-        "	movq	64(%rsp), %rdx",
-        "	testq	%rdx, %rdx",
-        "	movq	96(%rsp), %rdi",
-        "	movq	48(%rsp), %rcx",
-        "	je	_0ass_mask_source_0ass_asm_BB348_61",
-        "	movl	$1, %r8d",
-        "	movq	%rcx, %r14",
-        "	movq	%rbx, %rcx",
-        "	callq	_RNvCs5WqGp7zLRnA_7___rustc14___rust_dealloc",
-        "	movq	%r14, %rcx",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_61",
-        "_0ass_mask_source_0ass_asm_BB348_10:",
-        "_0ass_mask_source_0ass_asm_tmp3483:",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_11",
-        "_0ass_mask_source_0ass_asm_BB348_15:",
-        "_0ass_mask_source_0ass_asm_tmp3480:",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_11",
-        "_0ass_mask_source_0ass_asm_BB348_12:",
-        "_0ass_mask_source_0ass_asm_tmp3475:",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_11",
-        "_0ass_mask_source_0ass_asm_BB348_13:",
-        "_0ass_mask_source_0ass_asm_tmp3455:",
-        "	jmp	_0ass_mask_source_0ass_asm_BB348_11",
-        "_0ass_mask_source_0ass_asm_BB348_14:",
-        "_0ass_mask_source_0ass_asm_tmp3443:",
-        "_0ass_mask_source_0ass_asm_BB348_11:",
-        "	movq	96(%rsp), %rdi",
-        "	movq	48(%rsp), %rcx",
-        "_0ass_mask_source_0ass_asm_BB348_61:",
-        "	movl	$4, %r8d",
-        "	movq	%rdi, %rdx",
-        "	callq	_RNvCs5WqGp7zLRnA_7___rustc14___rust_dealloc",
-        "_0ass_mask_source_0ass_asm_BB348_62:",
-        "	movq	240(%rsp), %rcx",
-        "	movq	%rsi, %rdx",
-        "	callq	mask_source_0ass_asm_shim_drop_vec_char",
-        "	callq	mask_source_0ass_asm_shim_panic_cannot_unwind",
-        "	ud2",
-        options(att_syntax),
-    );
-}
-
-// 0ass : données référencées (pool de constantes).
-#[cfg(target_arch = "x86_64")]
-core::arch::global_asm!(
-    ".section	.rdata,\"dr\"\n	.p2align	4\n_0ass_mask_source_0ass_asm_anon.79f9dbbd14c2aeec0522b172c4990c0c.181:\n	.quad	_0ass_mask_source_0ass_asm_anon.79f9dbbd14c2aeec0522b172c4990c0c.180\n	.asciz	\"\\037\\000\\000\\000\\000\\000\\000\\000\\205\\000\\000\\000A\\000\\000\"\n\n.section	.rdata,\"dr\"\n	.p2align	4\n_0ass_mask_source_0ass_asm_anon.79f9dbbd14c2aeec0522b172c4990c0c.760:\n	.quad	_0ass_mask_source_0ass_asm_anon.79f9dbbd14c2aeec0522b172c4990c0c.180\n	.asciz	\"\\037\\000\\000\\000\\000\\000\\000\\000}}\\000\\000\\000\\n\\000\\000\"\n\n	.p2align	3, 0x0\n.section	.rdata,\"dr\"\n	.p2align	4\n_0ass_mask_source_0ass_asm_anon.79f9dbbd14c2aeec0522b172c4990c0c.860:\n	.asciz	\"\\001\\\"\\300\"\n\n	.p2align	3, 0x0\n.section	.rdata,\"dr\"\n	.p2align	4\n_0ass_mask_source_0ass_asm_anon.79f9dbbd14c2aeec0522b172c4990c0c.871:\n	.asciz	\"\\300\\300\"\n\n.section	.rdata,\"dr\"\n	.p2align	4\n_0ass_mask_source_0ass_asm_anon.79f9dbbd14c2aeec0522b172c4990c0c.180:\n	.asciz	\"crates\\\\zeroass_core\\\\src\\\\scan.rs\"\n\n	.p2align	3, 0x0\n.text\n"
-);
-
-// 0ass : wrapper — signature publique inchangée, le reste du programme compile.
-#[cfg(target_arch = "x86_64")]
-pub fn mask_source(src: &str, language: &LangProfile) -> String {
-    if std::hint::black_box(false) {
-        mask_source_portable(src, language)
-    } else {
-        mask_source_0ass_asm(src, language)
+    #[test]
+    fn preserves_newlines_and_utf8_length() {
+        let src = "// héllo\nfn f() {}\n";
+        let masked = mask_source(src, by_extension("rs").unwrap());
+        assert_eq!(masked.len(), src.len());
+        assert_eq!(masked.lines().count(), src.lines().count());
+        assert!(masked.contains("fn f()"));
     }
 }
 
-// 0ass : couche de shims pour les appels externes de l'assembleur.
-// Chaque shim est un point d'entrée stable qui retranscrit l'appel std.
-#[cfg(target_arch = "x86_64")]
-#[no_mangle]
-#[inline(never)]
-pub unsafe fn mask_source_0ass_asm_shim_drop_vec_char(p: *mut std::vec::Vec<char>) {
-    let v = &mut *p;
-    let cap = v.capacity();
-    if cap > 0 {
-        let layout = core::alloc::Layout::from_size_align_unchecked(
-            cap * core::mem::size_of::<char>(),
-            core::mem::align_of::<char>(),
-        );
-        std::alloc::dealloc(v.as_mut_ptr() as *mut u8, layout);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[no_mangle]
-#[inline(never)]
-pub fn mask_source_0ass_asm_shim_from_iter_chars(it: core::str::Chars<'_>) -> std::vec::Vec<char> {
-    let mut out: std::vec::Vec<char> = std::vec::Vec::new();
-    for c in it {
-        out.push(c);
-    }
-    out
-}
-
-#[cfg(target_arch = "x86_64")]
-#[no_mangle]
-#[inline(never)]
-pub fn mask_source_0ass_asm_shim_panic_cannot_unwind() -> ! {
-    std::process::abort()
-}
-
-#[cfg(target_arch = "x86_64")]
-#[no_mangle]
-#[inline(never)]
-pub fn mask_source_0ass_asm_shim_string_from_iter_chars(
-    it: std::vec::IntoIter<char>,
-) -> std::string::String {
-    let mut out = std::string::String::new();
-    for c in it {
-        out.push(c);
-    }
-    out
-}
-
-#[cfg(target_arch = "x86_64")]
-#[no_mangle]
-#[inline(never)]
-pub fn mask_source_0ass_asm_shim_starts_with(chars: &[char], at: usize, needle: &str) -> bool {
-    starts_with(chars, at, needle)
-}
-#[cfg(target_arch = "x86_64")]
-#[no_mangle]
-#[inline(never)]
-pub fn mask_source_0ass_asm_shim_rust_raw_string(
-    chars: &[char],
-    at: usize,
-) -> Option<(usize, String)> {
-    rust_raw_string(chars, at)
-}
-#[cfg(target_arch = "x86_64")]
-#[no_mangle]
-#[inline(never)]
-pub fn mask_source_0ass_asm_shim_find_seq(
-    chars: &[char],
-    from: usize,
-    needle: &str,
-) -> Option<usize> {
-    find_seq(chars, from, needle)
-}
-#[cfg(target_arch = "x86_64")]
-#[no_mangle]
-#[inline(never)]
-#[allow(improper_ctypes_definitions)]
-pub extern "C" fn mask_source_0ass_asm_shim_mask_range(out: &mut [char], from: usize, to: usize) {
-    mask_range(out, from, to)
-}
-#[cfg(target_arch = "x86_64")]
-#[no_mangle]
-#[inline(never)]
-pub fn mask_source_0ass_asm_shim_raw_close(open: &str) -> String {
-    raw_close(open)
-}
-
-// ---------------------------------------------------------------------------
-// Détection des fonctions
 // ---------------------------------------------------------------------------
 
 type RegexCache = Mutex<std::collections::HashMap<String, Option<Regex>>>;
@@ -2120,30 +1111,6 @@ fn real() -> u32 {
 // masquage que le repli portable. Les cibles `*_0ass_asm` sont appelées en
 // `extern "C"` ; un shim en ABI Rust transmettait mal les slices (from/to
 // inversés, slice vide) et le scan ne masquait plus les commentaires.
-#[cfg(all(test, target_arch = "x86_64"))]
-mod asm_mask_regression {
-    use super::*;
-    use crate::lang::by_extension;
-
-    #[test]
-    fn asm_mask_matches_portable_on_tricky_sources() {
-        let lang = by_extension("rs").unwrap();
-        let samples: &[&str] = &[
-            "//! x\nfn f() {}\n",
-            "/* a\n b */ fn g() {}\n",
-            "fn h() { let s = \"fn fake() {}\"; }\n",
-            "fn i() { let s = r#\"fn raw() {}\"#; }\n",
-            "fn j() { let c = '\\''; }\n",
-            "fn k() { let x = 'a'; let y = 1; }\n",
-            include_str!("../../zeroass_engine/src/asmgen/rewrite.rs"),
-        ];
-        for (i, src) in samples.iter().enumerate() {
-            let asm = mask_source(src, lang);
-            let portable = mask_source_portable(src, lang);
-            assert_eq!(asm, portable, "divergence sur l'echantillon {i}");
-        }
-    }
-}
 
 #[cfg(test)]
 mod line_index_tests {
