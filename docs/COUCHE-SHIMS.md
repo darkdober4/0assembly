@@ -366,10 +366,11 @@ Projet synthétique : 54 000 lignes, 4 500 fonctions.
 | avant (O(n²)) | 5,23 s |
 | après (`LineIndex`) | 1,46 s |
 | + suppression des allocations `Vec<char>` de `starts_with`/`find_seq` | 1,17 s |
+| + `body_end`/`scan_source` en octets (plus de `Vec<char>` ni de `String` par fonction) | 1,07 s |
 
-→ **4,5× plus rapide** au total (−78 %), à comportement identique.
-Le second gain vient de `mask_source` : `starts_with`/`find_seq` faisaient un
-`needle.chars().collect()` **à chaque appel**, dans une boucle par position.
+→ **~4,9× plus rapide** au total (−80 %), à comportement identique.
+Les gains viennent de trois choses : index de lignes, suppression des
+allocations par appel dans `mask_source`, et parcours en octets de `body_end`.
 
 ## Ce qui reste à faire
 

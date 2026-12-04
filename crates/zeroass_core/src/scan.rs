@@ -1416,29 +1416,28 @@ fn find_functions(masked: &str, language: &LangProfile, lines: &LineIndex) -> Ve
     out
 }
 
+/// Fin de ligne (offset du `\n`, ou longueur) en octets.
+fn line_end_bytes(s: &str, from: usize) -> usize {
+    s[from..].find('\n').map(|p| from + p).unwrap_or(s.len())
+}
+
 /// Détermine la fin du corps d'une fonction selon le style du langage.
-fn body_end(
-    masked: &str,
-    masked_chars: &[char],
-    def_offset: usize,
-    style: BodyStyle,
-    lines: &LineIndex,
-) -> usize {
+///
+/// Travail en **octets** : `masked` est déjà masqué, les accolades et les
+/// retours à la ligne sont ASCII. Évite `Vec<char>` + `String` par fonction.
+fn body_end(masked: &str, def_offset: usize, style: BodyStyle, lines: &LineIndex) -> usize {
     match style {
         BodyStyle::Braces => {
-            let Some(open) = masked_chars[def_offset..]
-                .iter()
-                .position(|c| *c == '{')
-                .map(|p| p + def_offset)
-            else {
+            let bytes = masked.as_bytes();
+            let Some(open_rel) = masked[def_offset..].find('{') else {
                 return masked.len();
             };
             let mut depth = 0i32;
-            let mut i = open;
-            while i < masked_chars.len() {
-                match masked_chars[i] {
-                    '{' => depth += 1,
-                    '}' => {
+            let mut i = def_offset + open_rel;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'{' => depth += 1,
+                    b'}' => {
                         depth -= 1;
                         if depth == 0 {
                             return i;
@@ -1452,45 +1451,52 @@ fn body_end(
         }
         BodyStyle::Indent => {
             let def_line_start = lines.line_start(def_offset);
-            let def_indent = masked[def_line_start..def_offset]
-                .chars()
-                .take_while(|c| *c == ' ' || *c == '\t')
+            let bytes = masked.as_bytes();
+            let def_indent = bytes[def_line_start..def_offset]
+                .iter()
+                .take_while(|&&b| b == b' ' || b == b'\t')
                 .count();
-            let mut i = line_end(masked_chars, def_offset) + 1;
+            let mut i = line_end_bytes(masked, def_offset) + 1;
             while i < masked.len() {
-                let line_end = line_end(masked_chars, i);
-                let line = &masked[i..line_end];
+                let end = line_end_bytes(masked, i);
+                let line = &masked[i..end];
                 let trimmed = line.trim();
                 if !trimmed.is_empty() {
-                    let indent = line.chars().take_while(|c| *c == ' ' || *c == '\t').count();
-                    if indent <= def_indent {
-                        return i;
-                    }
-                }
-                i = line_end + 1;
-            }
-            masked.len()
-        }
-        BodyStyle::End => {
-            let def_line_start = lines.line_start(def_offset);
-            let def_indent = masked[def_line_start..def_offset]
-                .chars()
-                .take_while(|c| *c == ' ' || *c == '\t')
-                .count();
-            let mut i = line_end(masked_chars, def_offset) + 1;
-            while i < masked.len() {
-                let line_end = line_end(masked_chars, i);
-                let line = masked[i..line_end].trim();
-                if line == "end" || line.starts_with("end ") || line.starts_with("end.") {
-                    let indent = masked[i..line_end]
-                        .chars()
-                        .take_while(|c| *c == ' ' || *c == '\t')
+                    let indent = line
+                        .as_bytes()
+                        .iter()
+                        .take_while(|&&b| b == b' ' || b == b'\t')
                         .count();
                     if indent <= def_indent {
                         return i;
                     }
                 }
-                i = line_end + 1;
+                i = end + 1;
+            }
+            masked.len()
+        }
+        BodyStyle::End => {
+            let def_line_start = lines.line_start(def_offset);
+            let bytes = masked.as_bytes();
+            let def_indent = bytes[def_line_start..def_offset]
+                .iter()
+                .take_while(|&&b| b == b' ' || b == b'\t')
+                .count();
+            let mut i = line_end_bytes(masked, def_offset) + 1;
+            while i < masked.len() {
+                let end = line_end_bytes(masked, i);
+                let line = masked[i..end].trim();
+                if line == "end" || line.starts_with("end ") || line.starts_with("end.") {
+                    let indent = masked[i..end]
+                        .as_bytes()
+                        .iter()
+                        .take_while(|&&b| b == b' ' || b == b'\t')
+                        .count();
+                    if indent <= def_indent {
+                        return i;
+                    }
+                }
+                i = end + 1;
             }
             masked.len()
         }
@@ -1912,13 +1918,12 @@ pub fn scan_file(path: &Path, rel_path: &str, language: &LangProfile) -> Vec<Sca
 pub fn scan_source(src: &str, rel_path: &str, language: &LangProfile) -> Vec<ScanHit> {
     let masked = mask_source(src, language);
     let lines = LineIndex::new(&masked);
-    let chars: Vec<char> = masked.chars().collect();
     let mut hits = Vec::new();
 
     for def in find_functions(&masked, language, &lines) {
-        let end = body_end(&masked, &chars, def.offset, language.body, &lines);
-        let body: String = chars[def.offset..end.min(chars.len())].iter().collect();
-        let (signals, score, metrics) = detect_signals(&body, language);
+        let end = body_end(&masked, def.offset, language.body, &lines);
+        let body = &masked[def.offset..end.min(masked.len())];
+        let (signals, score, metrics) = detect_signals(body, language);
         if score < MIN_CANDIDATE_SCORE {
             continue;
         }
@@ -2175,5 +2180,39 @@ mod line_index_tests {
         assert_eq!(idx.line_start(3), 2);
         assert_eq!(idx.line_start(5), 5);
         assert_eq!(idx.line_start(src.len()), 5);
+    }
+}
+
+#[cfg(test)]
+mod body_end_byte_tests {
+    use super::*;
+    use crate::lang::BodyStyle;
+
+    #[test]
+    fn byte_body_end_matches_expected() {
+        let src = "fn f() {\n    let x = 1;\n}\n";
+        let idx = LineIndex::new(src);
+        assert_eq!(
+            body_end(src, 0, BodyStyle::Braces, &idx),
+            src.rfind('}').unwrap()
+        );
+
+        let py = "fn f():\n    x = 1\n    y = 2\nz = 3\n";
+        let idx = LineIndex::new(py);
+        assert_eq!(
+            body_end(py, 0, BodyStyle::Indent, &idx),
+            py.find("z = 3").unwrap()
+        );
+
+        let rb = "function f()\n  x = 1\nend\n";
+        let idx = LineIndex::new(rb);
+        assert_eq!(
+            body_end(rb, 0, BodyStyle::End, &idx),
+            rb.find("end").unwrap()
+        );
+
+        let expr = "a + b";
+        let idx = LineIndex::new(expr);
+        assert_eq!(body_end(expr, 0, BodyStyle::Expression, &idx), expr.len());
     }
 }
