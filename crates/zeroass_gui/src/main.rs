@@ -10,6 +10,7 @@ use eframe::egui;
 use zeroass_core::manifest::{Manifest, ManifestProject, Status, TargetInfo};
 use zeroass_engine::campaign::{self, CampaignOptions};
 use zeroass_engine::asmgen::{self, progress_messages, clear_progress_messages};
+use zeroass_engine::suggest::suggest;
 
 /// Résultat d'une tâche exécutée en arrière-plan.
 struct TaskResult {
@@ -452,8 +453,26 @@ impl eframe::App for App {
                     }
                 }
                 ui.separator();
-                if ui.add_enabled(!busy, egui::Button::new("IA")).clicked() {
-                    self.status = "IA non implémentée".into();
+                if ui
+                    .add(egui::Button::new("Suggérer"))
+                    .on_hover_text(
+                        "Choisit le candidat en attente de revue au gain estimé le plus haut",
+                    )
+                    .clicked()
+                {
+                    let suggestion = suggest(&self.manifest.candidates);
+                    self.status = suggestion.rationale.clone();
+                    if let Some(id) = &suggestion.candidate_id {
+                        if let Some(idx) = self.manifest.candidates.iter().position(|c| &c.id == id)
+                        {
+                            self.selected = Some(idx);
+                            // Rendre la sélection visible même si un filtre l'écarte.
+                            if !self.visible().contains(&idx) {
+                                self.filter.clear();
+                                self.only_pending = false;
+                            }
+                        }
+                    }
                 }
             });
         });

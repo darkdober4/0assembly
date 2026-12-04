@@ -47,11 +47,50 @@ pub fn suggest(candidates: &[Candidate]) -> Suggestion {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zeroass_core::manifest::RiskLevel;
+
+    fn candidate(id: &str, hotness: f64, status: Status) -> Candidate {
+        Candidate {
+            id: id.into(),
+            file: "src/a.rs".into(),
+            fn_name: format!("f{id}"),
+            lang: "rust".into(),
+            start_line: 1,
+            end_line: 2,
+            runtime_share_pct: None,
+            hotness_estimate: hotness,
+            detected: Vec::new(),
+            strategy: "bounds_elimination".into(),
+            strategy_reason: String::new(),
+            targets: Vec::new(),
+            measurement: None,
+            risk: zeroass_core::manifest::Risk {
+                ub: RiskLevel::Low,
+                portability: zeroass_core::manifest::TargetSupport::Portable,
+                review_required: true,
+            },
+            compatibility: Default::default(),
+            status,
+            confidence: zeroass_core::scan::Confidence::Low,
+        }
+    }
 
     #[test]
     fn suggest_without_candidates_returns_empty() {
         let s = suggest(&[]);
         assert_eq!(s.candidate_id, None);
         assert!(s.rationale.contains("aucun candidat"));
+    }
+
+    #[test]
+    fn suggest_picks_hottest_pending_candidate() {
+        let candidates = vec![
+            candidate("A1", 10.0, Status::Review),
+            candidate("A2", 42.0, Status::Review),
+            candidate("A3", 99.0, Status::Rejected),
+        ];
+        let s = suggest(&candidates);
+        assert_eq!(s.candidate_id.as_deref(), Some("A2"));
+        assert!(s.rationale.contains("A2"));
     }
 }
