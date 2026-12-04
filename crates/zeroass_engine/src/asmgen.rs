@@ -1519,6 +1519,36 @@ fn generate_asm_via_whole_crate(
     outcome
 }
 
+/// Arguments `cargo rustc` **communs** aux deux chemins (export en lot et
+/// conversion unitaire).
+///
+/// Indispensable : avec des réglages différents (LTO activé d'un côté, désactivé
+/// de l'autre), le code généré diffère, les monomorphisations sont fusionnées ou
+/// non, et le verdict de l'export ne correspond plus à ce que fait `Assembleur`.
+fn cargo_rustc_args(target: &[String]) -> Vec<String> {
+    let mut args: Vec<String> = vec!["rustc".to_string()];
+    args.extend(target.iter().cloned());
+    for a in [
+        "--release",
+        "--config",
+        "profile.release.lto=false",
+        "--",
+        "--emit",
+        "asm",
+        "-C",
+        "debuginfo=0",
+    ] {
+        args.push(a.to_string());
+    }
+    if let Some(cpu) = asm_target_cpu() {
+        if cpu != "generic" {
+            args.push("-C".to_string());
+            args.push(format!("target-cpu={cpu}"));
+        }
+    }
+    args
+}
+
 /// Compile chaque cible du crate (`--lib`, puis chaque `--bin`) avec
 /// `--emit asm` et extrait le corps du symbole demandé.
 fn build_crate_and_extract(
@@ -1549,17 +1579,7 @@ fn build_and_extract_once(
     target: &[String],
     strict: bool,
 ) -> Result<(String, String, Vec<String>)> {
-    let mut args: Vec<String> = vec!["rustc".to_string()];
-    args.extend(target.iter().cloned());
-    for a in ["--release", "--", "--emit", "asm"] {
-        args.push(a.to_string());
-    }
-    if let Some(cpu) = asm_target_cpu() {
-        if cpu != "generic" {
-            args.push("-C".to_string());
-            args.push(format!("target-cpu={cpu}"));
-        }
-    }
+    let args = cargo_rustc_args(target);
 
     let mut cmd = std::process::Command::new("cargo");
     cmd.args(&args)
@@ -2267,30 +2287,7 @@ fn crate_targets(crate_root: &Path) -> Vec<Vec<String>> {
 fn build_crate_asm(crate_root: &Path) -> Result<(), String> {
     let mut last: Option<String> = None;
     for target in crate_targets(crate_root) {
-        let mut args: Vec<String> = vec!["rustc".to_string()];
-        args.extend(target.iter().cloned());
-        // Mode « triage » : sans LTO (nettement plus rapide pour balayer tout un
-        // projet). Le code extrait reste fidèle au source, mais peut différer du
-        // binaire final produit avec LTO.
-        for a in [
-            "--release",
-            "--config",
-            "profile.release.lto=false",
-            "--",
-            "--emit",
-            "asm",
-            "-C",
-            "debuginfo=0",
-        ] {
-            args.push(a.to_string());
-        }
-        // Jeu d'instructions (option `[asm] target_cpu`).
-        if let Some(cpu) = asm_target_cpu() {
-            if cpu != "generic" {
-                args.push("-C".to_string());
-                args.push(format!("target-cpu={cpu}"));
-            }
-        }
+        let args = cargo_rustc_args(&target);
         let out = std::process::Command::new("cargo")
             .args(&args)
             .current_dir(crate_root)
