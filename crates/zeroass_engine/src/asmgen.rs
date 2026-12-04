@@ -2210,8 +2210,9 @@ fn impl_or_trait_spans(src: &str) -> Vec<(usize, usize)> {
 }
 
 /// Compile le crate en `--emit asm` (`--lib`, puis `--bins`).
-fn build_crate_asm(crate_root: &Path) -> Result<()> {
-    let mut last: Option<anyhow::Error> = None;
+/// En cas d'échec, renvoie la stderr **complète** (diagnostic par localisation).
+fn build_crate_asm(crate_root: &Path) -> Result<(), String> {
+    let mut last: Option<String> = None;
     for target in [&["--lib"][..], &["--bins"][..]] {
         let mut args: Vec<&str> = vec!["rustc"];
         args.extend_from_slice(target);
@@ -2247,15 +2248,13 @@ fn build_crate_asm(crate_root: &Path) -> Result<()> {
         match out {
             Ok(o) if o.status.success() => return Ok(()),
             Ok(o) => {
-                let e = String::from_utf8_lossy(&o.stderr);
-                let tail: Vec<&str> = e.lines().rev().take(40).collect();
-                let tail = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
-                last = Some(anyhow!("cargo {} :\n{}", target.join(" "), tail));
+                let e = String::from_utf8_lossy(&o.stderr).to_string();
+                last = Some(e);
             }
-            Err(e) => last = Some(anyhow::Error::from(e)),
+            Err(e) => last = Some(format!("cargo introuvable : {e}")),
         }
     }
-    Err(last.unwrap_or_else(|| anyhow!("compilation impossible")))
+    Err(last.unwrap_or_else(|| "compilation impossible".to_string()))
 }
 
 /// Écrit les artefacts d'un candidat (asm, remplacement, note) et renvoie son
@@ -2341,7 +2340,7 @@ fn try_batch_build(
     root: &Path,
     items: &[&BatchItem],
     originals: &std::collections::BTreeMap<PathBuf, String>,
-) -> Result<()> {
+) -> Result<(), String> {
     let mut files: Vec<PathBuf> = Vec::new();
     for it in items {
         if !files.contains(&it.file) {
@@ -2359,7 +2358,9 @@ fn try_batch_build(
             let at = it.insert.min(text.len());
             text.insert_str(at, &it.shim);
         }
-        std::fs::write(file, text)?;
+        if let Err(e) = std::fs::write(file, text) {
+            return Err(format!("écriture de {} : {e}", file.display()));
+        }
     }
     let result = build_crate_asm(root);
     for file in &files {
@@ -2368,6 +2369,74 @@ fn try_batch_build(
         }
     }
     result
+}
+
+/// Identifie le shim fautif à partir de l'erreur de rustc (`--> fichier:ligne`).
+///
+/// Bien plus efficace que la bissection : un seul build par shim fautif au lieu
+/// de `log₂(N)`.
+fn culprit_from_error(
+    err: &str,
+    items: &[&BatchItem],
+    originals: &std::collections::BTreeMap<PathBuf, String>,
+) -> Option<String> {
+    // (id, fichier normalisé, première ligne du shim, dernière ligne)
+    let mut spans: Vec<(String, String, usize, usize)> = Vec::new();
+    let mut files: Vec<PathBuf> = Vec::new();
+    for it in items {
+        if !files.contains(&it.file) {
+            files.push(it.file.clone());
+        }
+    }
+    for file in &files {
+        let Some(orig) = originals.get(file) else {
+            continue;
+        };
+        // Reconstitue le fichier injecté exactement comme `try_batch_build`.
+        let mut text = orig.clone();
+        let mut mine: Vec<&&BatchItem> = items.iter().filter(|i| &i.file == file).collect();
+        mine.sort_by_key(|i| std::cmp::Reverse(i.insert));
+        for m in &mine {
+            let at = m.insert.min(text.len());
+            text.insert_str(at, &m.shim);
+        }
+        for it in mine {
+            if let Some(p) = text.find(&batch_symbol(&it.id)) {
+                let start = text[..p].matches('\n').count() + 1;
+                let end = start + it.shim.matches('\n').count();
+                spans.push((
+                    it.id.clone(),
+                    file.to_string_lossy().replace('/', "\\"),
+                    start,
+                    end,
+                ));
+            }
+        }
+    }
+
+    for line in err.lines() {
+        let t = line.trim();
+        let Some(rest) = t.strip_prefix("--> ") else {
+            continue;
+        };
+        // `chemin:ligne:colonne` (le chemin Windows contient `C:\`).
+        let mut parts: Vec<&str> = rest.rsplitn(3, ':').collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let _col = parts[0];
+        let line_no: usize = match parts[1].trim().parse() {
+            Ok(n) => n,
+            Err(_) => continue,
+        };
+        let path = parts[2].replace('/', "\\");
+        for (id, file, start, end) in &spans {
+            if file.ends_with(&path) && line_no >= *start && line_no <= *end {
+                return Some(id.clone());
+            }
+        }
+    }
+    None
 }
 
 /// Extrait et écrit les artefacts des candidats **du build qui vient d'avoir
@@ -2428,8 +2497,8 @@ fn batch_extract(
 }
 
 /// Première(s) ligne(s) utile(s) d'une erreur de compilation, pour la note.
-fn short_error(e: &anyhow::Error) -> String {
-    let text = format!("{e:#}");
+fn short_error(text: &str) -> String {
+    let text = text.to_string();
     let mut picked: Vec<&str> = text
         .lines()
         .map(|l| l.trim())
@@ -2463,6 +2532,40 @@ fn persist_autonomy(report_dir: &Path, info: &std::collections::BTreeMap<String,
     if let Ok(text) = serde_json::to_string_pretty(info) {
         let _ = std::fs::write(report_dir.join("autonomy.json"), text);
     }
+}
+
+/// Bissection : isole les shims qui empêchent la compilation.
+///
+/// Renvoie `(lot sain, [(id, raison)])`. Le dernier build effectué peut être un
+/// sous-ensemble : l'appelant doit **reconstruire** le lot sain avant d'extraire
+/// (les fichiers `.s` sont écrasés à chaque compilation).
+fn bisect_good<'a>(
+    root: &Path,
+    items: &[&'a BatchItem],
+    originals: &std::collections::BTreeMap<PathBuf, String>,
+) -> (Vec<&'a BatchItem>, Vec<(String, String)>) {
+    let mut good: Vec<&BatchItem> = Vec::new();
+    let mut bad: Vec<(String, String)> = Vec::new();
+    let mut stack: Vec<Vec<&BatchItem>> = vec![items.to_vec()];
+    while let Some(set) = stack.pop() {
+        if set.is_empty() {
+            continue;
+        }
+        match try_batch_build(root, &set, originals) {
+            Ok(()) => good.extend(set),
+            Err(e) => {
+                if set.len() == 1 {
+                    bad.push((set[0].id.clone(), short_error(&e)));
+                } else {
+                    let mid = set.len() / 2;
+                    let (a, b) = set.split_at(mid);
+                    stack.push(a.to_vec());
+                    stack.push(b.to_vec());
+                }
+            }
+        }
+    }
+    (good, bad)
 }
 
 /// Exporte **tous** les candidats du manifeste en une seule compilation.
@@ -2574,74 +2677,87 @@ pub fn export_all(project: &Path, report_dir: &Path) -> Result<BatchOutcome> {
     let mut processed = 0usize;
     let mut error_log = String::new();
     for (root, items) in groups {
-        // 1) Compilation groupée : tous les shims du crate, puis extraction
-        //    immédiate (les .s ne survivent pas aux builds suivants).
-        let all: Vec<&BatchItem> = items.iter().collect();
-        let grouped = try_batch_build(&root, &all, &originals);
-        if let Err(e) = &grouped {
-            // Diagnostic : consigner l'échec du build groupé.
-            let _ = std::fs::write(asm_dir.join("grouped-error.log"), format!("{e:#}"));
+        // 1) Build groupé, puis retrait **ciblé** des shims fautifs d'après la
+        //    localisation donnée par rustc : un seul build par shim fautif
+        //    (au lieu de log₂(N) avec la bissection).
+        let mut remaining: Vec<&BatchItem> = items.iter().collect();
+        let mut bad: Vec<(String, String)> = Vec::new();
+        let mut grouped_error: Option<String> = None;
+        // Vrai si le dernier build réussi porte exactement sur `remaining`
+        // (évite une recompilation inutile avant extraction).
+        let mut last_built_ok = false;
+        let mut guard = 0usize;
+        while !remaining.is_empty() && guard <= items.len() + 2 {
+            guard += 1;
+            match try_batch_build(&root, &remaining, &originals) {
+                Ok(()) => {
+                    last_built_ok = true;
+                    break;
+                }
+                Err(err) => {
+                    if grouped_error.is_none() {
+                        grouped_error = Some(err.clone());
+                    }
+                    if let Some(id) = culprit_from_error(&err, &remaining, &originals) {
+                        bad.push((id.clone(), short_error(&err)));
+                        remaining.retain(|i| i.id != id);
+                        continue;
+                    }
+                    // Pas de localisation exploitable : bissection du reste.
+                    let (good, more_bad) = bisect_good(&root, &remaining, &originals);
+                    bad.extend(more_bad);
+                    remaining = good;
+                    last_built_ok = false;
+                    break;
+                }
+            }
+        }
+
+        if let Some(err) = &grouped_error {
+            let _ = std::fs::write(asm_dir.join("grouped-error.log"), err);
             if std::env::var_os("0ASS_BATCH_STOP").is_some() {
                 persist_autonomy(report_dir, &info);
                 return Ok(BatchOutcome {
                     total,
                     autonomous: 0,
-                    message: format!("arrêt diagnostic : {e:#}"),
+                    message: format!("arrêt diagnostic : {}", short_error(err)),
                 });
             }
         }
-        if grouped.is_ok() {
-            batch_extract(
-                &root,
-                &all,
-                &asm_dir,
-                report_dir,
-                &arch,
-                full_export,
-                &mut info,
-                &mut processed,
-                total,
-            );
-            continue;
-        }
 
-        // 2) Repli par bissection : on isole les quelques shims fautifs en
-        //    O(k log n) builds, puis on extrait tout le lot sain d'un coup.
-        //    Pour un shim seul, on conserve l'erreur de rustc (diagnostic).
-        let mut good: Vec<&BatchItem> = Vec::new();
-        let mut bad: Vec<(String, String)> = Vec::new();
-        let mut stack: Vec<Vec<&BatchItem>> = vec![all.clone()];
-        while let Some(set) = stack.pop() {
-            if set.is_empty() {
-                continue;
-            }
-            match try_batch_build(&root, &set, &originals) {
-                Ok(()) => good.extend(set),
+        // 2) Un seul build avec **tout** le lot sain, puis extraction : les
+        //    fichiers `.s` sont écrasés à chaque compilation, donc le dernier
+        //    build doit couvrir exactement ce qu'on veut extraire.
+        if !remaining.is_empty() {
+            let build = if last_built_ok {
+                Ok(())
+            } else {
+                try_batch_build(&root, &remaining, &originals)
+            };
+            match build {
+                Ok(()) => batch_extract(
+                    &root,
+                    &remaining,
+                    &asm_dir,
+                    report_dir,
+                    &arch,
+                    full_export,
+                    &mut info,
+                    &mut processed,
+                    total,
+                ),
                 Err(e) => {
-                    if set.len() == 1 {
-                        bad.push((set[0].id.clone(), short_error(&e)));
-                    } else {
-                        let mid = set.len() / 2;
-                        let (a, b) = set.split_at(mid);
-                        stack.push(a.to_vec());
-                        stack.push(b.to_vec());
+                    for it in &remaining {
+                        processed += 1;
+                        info.insert(
+                            it.id.clone(),
+                            AutonomyInfo::no(format!("compilation en échec : {}", short_error(&e))),
+                        );
                     }
                 }
             }
         }
-        if !good.is_empty() {
-            batch_extract(
-                &root,
-                &good,
-                &asm_dir,
-                report_dir,
-                &arch,
-                full_export,
-                &mut info,
-                &mut processed,
-                total,
-            );
-        }
+
         for (id, reason) in bad {
             processed += 1;
             info.insert(
@@ -2885,6 +3001,45 @@ mod tests {
     fn extract_missing_modules_parses_stderr() {
         let stderr = "error[E0433]: cannot find `mods` in the crate root\n";
         assert_eq!(extract_missing_modules(stderr), vec!["mods".to_string()]);
+    }
+
+    #[test]
+    fn culprit_is_located_from_rustc_error() {
+        use std::collections::BTreeMap;
+        let dir = std::env::temp_dir().join(format!("0ass-culprit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.rs");
+        let original = "fn a() {}\n\nfn b() {}\n".to_string();
+        std::fs::write(&file, &original).unwrap();
+        let sig = parse_fn("fn b() {}").unwrap();
+        let shim = "\n\n// 0ass (lot) : shim temporaire d'extraction.\n#[no_mangle]\npub extern \"C\" fn _0assx_A1() {}\n";
+        let item = BatchItem {
+            id: "A1".into(),
+            name: "b".into(),
+            file: file.clone(),
+            sig,
+            shim: shim.to_string(),
+            insert: original.len(),
+        };
+        let mut originals = BTreeMap::new();
+        originals.insert(file.clone(), original.clone());
+
+        // Ligne de l'erreur au cœur du shim.
+        let injected = format!("{original}{shim}");
+        let pos = injected.find("_0assx_A1").unwrap();
+        let line = injected[..pos].matches('\n').count() + 1;
+        let err = format!(
+            "error: expected one of `!`\n  --> {}:{line}:5\n",
+            file.display()
+        );
+        assert_eq!(
+            culprit_from_error(&err, &[&item], &originals),
+            Some("A1".to_string())
+        );
+        // Une ligne hors du shim ne désigne personne.
+        let err2 = format!("error: x\n  --> {}:1:1\n", file.display());
+        assert_eq!(culprit_from_error(&err2, &[&item], &originals), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
