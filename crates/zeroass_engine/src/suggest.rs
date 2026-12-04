@@ -1,14 +1,14 @@
-//! Couche de décision assistée (IA) : suggestion de cible de réécriture.
+//! Suggestion heuristique de cible de réécriture.
 //!
-//! L'IA propose un candidat / une stratégie. La décision finale reste portée
-//! par l'humain via le bouton « Assembleur » : l'IA ne modifie jamais le code
-//! toute seule.
+//! Aucun appel à un modèle de langage : on classe simplement les candidats en
+//! attente de revue par `hotness_estimate`. La décision finale reste portée
+//! par l'humain via le bouton « Assembleur » : rien n'est modifié tout seul.
 
 use zeroass_core::manifest::{Candidate, Status};
 
-/// Décision IA.
+/// Suggestion de réécriture.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AiDecision {
+pub struct Suggestion {
     /// Candidat suggéré (identifiant), si pertinent.
     pub candidate_id: Option<String>,
     /// Stratégie suggérée.
@@ -17,8 +17,8 @@ pub struct AiDecision {
     pub rationale: String,
 }
 
-/// Détermine la suggestion de réécriture pour la liste des candidats.
-pub fn decide(candidates: &[Candidate]) -> AiDecision {
+/// Choisit le candidat en attente de revue dont le gain estimé est le plus haut.
+pub fn suggest(candidates: &[Candidate]) -> Suggestion {
     let pending: Vec<&Candidate> = candidates
         .iter()
         .filter(|c| c.status == Status::Review)
@@ -28,19 +28,19 @@ pub fn decide(candidates: &[Candidate]) -> AiDecision {
             .partial_cmp(&b.hotness_estimate)
             .unwrap_or(std::cmp::Ordering::Equal)
     }) {
-        return AiDecision {
+        return Suggestion {
             candidate_id: Some(best.id.clone()),
             strategy: Some(best.strategy.clone()),
             rationale: format!(
-                "IA : cible suggérée {} ({}), stratégie {} — gain estime {:.1} %",
+                "Heuristique : cible suggérée {} ({}), stratégie {} — gain estime {:.1} %",
                 best.id, best.fn_name, best.strategy, best.hotness_estimate
             ),
         };
     }
-    AiDecision {
+    Suggestion {
         candidate_id: None,
         strategy: None,
-        rationale: "IA : aucun candidat en attente de revue".to_string(),
+        rationale: "Heuristique : aucun candidat en attente de revue".to_string(),
     }
 }
 
@@ -49,9 +49,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decide_without_candidates_returns_empty() {
-        let d = decide(&[]);
-        assert_eq!(d.candidate_id, None);
-        assert!(d.rationale.contains("aucun candidat"));
+    fn suggest_without_candidates_returns_empty() {
+        let s = suggest(&[]);
+        assert_eq!(s.candidate_id, None);
+        assert!(s.rationale.contains("aucun candidat"));
     }
 }
