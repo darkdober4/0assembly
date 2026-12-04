@@ -308,6 +308,28 @@ _RINvNvMs5_NtCs7O965yhFJjN_5alloc7raw_vecINtB8_11RawVecInnerpE7reserve21do_reser
 _RNvMs8_NtCs7O965yhFJjN_5alloc7raw_vecNtB5_11RawVecInner11finish_growCskTRZ5fSbMbL_3gen
 ```
 
+## Deuxième conversion : A39 `mask_source`
+
+Candidat le plus complexe **réellement convertible** (`zeroass_core/scan.rs`,
+105 lignes, 6 familles de signaux ; les plus gros candidats comme `gen_entry`
+ont 272 appels externes `format!`/`anyhow`/`fs`/`Command`).
+
+- 17 appels externes au départ ;
+- `mask_source` + `count_arith` convertis ;
+- 9 shims générés (6 fonctions du projet, `Vec<char>` depuis `Chars`,
+  `String` depuis `IntoIter<char>`, drop glue `Vec<char>`, panic) ;
+- tests debug, release et workspace OK (49 tests).
+
+Deux mécanismes supplémentaires ont été nécessaires :
+
+1. **Bascule path A → path B** : le crate autonome `gen.rs` injecte parfois des
+   fonctions du projet ; leurs symboles deviennent `gen::…`, absents du vrai
+   crate. Si une injection a eu lieu, on compile le crate entier (path B).
+2. **Shims de fonctions du projet** : les helpers privés (`starts_with`,
+   `find_seq`, `raw_close`…) sont inlinés puis éliminés. On génère un shim
+   `#[no_mangle]` avec leur signature (`build_project_shims`) et on réécrit
+   l'appel de l'asm vers ce shim. La vraie fonction reste en Rust.
+
 ## Ce qui reste à faire
 
 - [x] **Corriger le shim `RawVec`** : la disposition réelle est `cap` à 0 et
@@ -321,6 +343,12 @@ _RNvMs8_NtCs7O965yhFJjN_5alloc7raw_vecNtB5_11RawVecInner11finish_growCskTRZ5fSbM
   noms préfixes (`foo` / `foo_in_dir`), corrigé avec test de régression.
 - [x] **Générer et réécrire les shims automatiquement** dans
   `build_replacement`, avec des noms uniques par fonction.
+- [x] **Deuxième conversion complexe** : `A39 mask_source` (105 lignes,
+  boucles imbriquées, `Vec<char>`), avec `count_arith` en dépendance.
+- [x] **Shims de fonctions du projet** : `build_project_shims` génère un
+  `#[no_mangle]` à partir de la signature des helpers privés.
+- [x] **Bascule path A → path B** quand le crate `gen.rs` a dû injecter du
+  code du projet (symboles `gen::…` sinon absents).
 - [ ] **Sortir les shims dans un module dédié** (`asmgen/shims.rs`) plutôt que
   de les coller dans `extract.rs`, et documenter la dépendance au toolchain.
 - [ ] **Étendre la reconnaissance** : types de `drop_glue` et monomorphisations

@@ -75,6 +75,7 @@ pub fn write_one(
         body: body.clone(),
         data: data.clone(),
         external: external.clone(),
+        project_shims: Vec::new(),
         start: 0,
         end: 0,
         sig: sig.clone(),

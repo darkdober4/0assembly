@@ -118,6 +118,9 @@ pub struct GenFn {
     pub data: String,
     /// Appels externes restés non résolus (vide = fonction autonome).
     pub external: Vec<String>,
+    /// Shims pour les fonctions du projet appelées par l'asm mais non converties :
+    /// `(symbole manglé, nom du shim, source Rust du shim)`.
+    pub project_shims: Vec<(String, String, String)>,
     /// Bornes de la fonction dans la source (0-based, end exclusive).
     pub start: usize,
     pub end: usize,
@@ -272,6 +275,7 @@ mod tests {
             body: "\tmovl %edi, %eax\n\tretq".into(),
             data: String::new(),
             external: Vec::new(),
+            project_shims: Vec::new(),
             start: 0,
             end: 1,
             sig,

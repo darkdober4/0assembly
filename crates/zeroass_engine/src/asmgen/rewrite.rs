@@ -59,6 +59,12 @@ fn shim_kind(sym: &str) -> Option<&'static str> {
         Some("drop_vec_str")
     } else if sym.contains("RawVecInner") && sym.contains("7reserve21do_reserve_and_handle") {
         Some("reserve_and_handle")
+    } else if sym.contains("spec_from_iter_nested") && sym.contains("5Chars") {
+        Some("from_iter_chars")
+    } else if sym.contains("6String") && sym.contains("FromIterator") && sym.contains("IntoIter") {
+        Some("string_from_iter_chars")
+    } else if sym.contains("9drop_glue") && sym.contains("3vec3VeccE") {
+        Some("drop_vec_char")
     } else {
         None
     }
@@ -129,6 +135,49 @@ pub unsafe fn __SHIM_NAME__(
     p: *mut std::vec::Vec<&str>,
 ) {
     core::ptr::drop_in_place(p);
+}
+"#
+        }
+        "from_iter_chars" => {
+            r#"#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+#[inline(never)]
+pub fn __SHIM_NAME__(it: core::str::Chars<'_>) -> std::vec::Vec<char> {
+    let mut out: std::vec::Vec<char> = std::vec::Vec::new();
+    for c in it {
+        out.push(c);
+    }
+    out
+}
+"#
+        }
+        "string_from_iter_chars" => {
+            r#"#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+#[inline(never)]
+pub fn __SHIM_NAME__(it: std::vec::IntoIter<char>) -> std::string::String {
+    let mut out = std::string::String::new();
+    for c in it {
+        out.push(c);
+    }
+    out
+}
+"#
+        }
+        "drop_vec_char" => {
+            r#"#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+#[inline(never)]
+pub unsafe fn __SHIM_NAME__(p: *mut std::vec::Vec<char>) {
+    let v = &mut *p;
+    let cap = v.capacity();
+    if cap > 0 {
+        let layout = core::alloc::Layout::from_size_align_unchecked(
+            cap * core::mem::size_of::<char>(),
+            core::mem::align_of::<char>(),
+        );
+        std::alloc::dealloc(v.as_mut_ptr() as *mut u8, layout);
+    }
 }
 "#
         }
@@ -261,7 +310,14 @@ pub fn build_replacement(entry: &GenFn, arch: &str, cfg: &GenConfig) -> String {
         .next()
         .unwrap_or(entry.body.as_str());
     let (asm_body, shims) = if cfg.keep_fallback && !native && arch == "x86_64" {
-        apply_shims(live_body, symbol)
+        let (mut body, mut shims) = apply_shims(live_body, symbol);
+        // Fonctions du projet appelées par l'asm mais non converties : shims
+        // dédiés pour forcer l'émission de leur symbole.
+        for (mangled, name, source) in &entry.project_shims {
+            body = body.replace(mangled, name);
+            shims.push_str(source);
+        }
+        (body, shims)
     } else {
         (live_body.to_string(), String::new())
     };

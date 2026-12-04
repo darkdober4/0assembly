@@ -13,7 +13,9 @@ use super::extract::{
     extract_type_defs_in_dir, find_fn_definition_in_dir, find_module_file, gather_local_closure,
     is_allowed_external, AsmIndex, MAX_CLOSURE_SYMBOLS,
 };
-use super::parse::{parse_fn, referenced_type_names, sig_type_names, strip_all_portable};
+use super::parse::{
+    locate_function, parse_fn, referenced_type_names, sig_type_names, strip_all_portable,
+};
 use super::{FnSig, GenConfig, GenFn};
 
 /// Trouve le dossier contenant `Cargo.toml` en remontant depuis un chemin donné
@@ -383,6 +385,85 @@ pub fn base_name_from_sig(sig: &FnSig) -> String {
         .to_string()
 }
 
+/// Dernier identifiant d'un symbole manglé legacy (`…11starts_with` →
+/// `starts_with`). Le mangling préfixe chaque composant par sa longueur, sans
+/// séparateur : on cherche le dernier `<longueur><nom>` cohérent.
+fn mangled_tail(sym: &str) -> Option<String> {
+    let b = sym.as_bytes();
+    for p in (0..b.len()).rev() {
+        if !b[p].is_ascii_digit() {
+            continue;
+        }
+        let mut q = p;
+        while q > 0 && b[q - 1].is_ascii_digit() {
+            q -= 1;
+        }
+        let Ok(len) = sym[q..=p].parse::<usize>() else {
+            continue;
+        };
+        let name = &sym[p + 1..];
+        if !name.is_empty()
+            && name.len() == len
+            && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+/// Construit les shims des fonctions **du projet** appelées par l'asm mais non
+/// converties. Ces fonctions privées sont souvent inlinées puis éliminées : le
+/// shim `#[no_mangle]` force l'émission du symbole et appelle la vraie fonction.
+fn build_project_shims(
+    src: &str,
+    prefix: &str,
+    external: &[String],
+) -> Vec<(String, String, String)> {
+    let lines: Vec<&str> = src.lines().collect();
+    let base_name = prefix.strip_suffix("_0ass_asm").unwrap_or(prefix);
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    for sym in external {
+        let Some(tail) = mangled_tail(sym) else {
+            continue;
+        };
+        // `mask_range_0ass_asm` → `mask_range` (le wrapper Rust correspondant).
+        let base = tail.strip_suffix("_0ass_asm").unwrap_or(&tail);
+        if base.is_empty() || base == base_name || base == "main" {
+            continue;
+        }
+        let Some((start_line, end_line)) = locate_function(src, base) else {
+            continue;
+        };
+        if start_line == 0 || end_line > lines.len() {
+            continue;
+        }
+        let text = lines[start_line - 1..end_line].join("\n");
+        let Some(sig) = parse_fn(&text) else {
+            continue;
+        };
+        if sig.is_async || sig.is_const || sig.is_generic {
+            continue;
+        }
+        let name = format!("{prefix}_shim_{base}");
+        if out.iter().any(|(_, n, _)| n == &name) {
+            continue;
+        }
+        let unsafe_kw = if sig.is_unsafe { "unsafe " } else { "" };
+        let rendered = format!(
+            "#[cfg(target_arch = \"x86_64\")]\n\
+             #[no_mangle]\n\
+             #[inline(never)]\n\
+             pub {unsafe_kw}fn {name}({params}){ret} {{\n    {base}({args})\n}}\n",
+            params = sig.params.join(", "),
+            ret = sig.ret,
+            args = sig.args.join(", "),
+        );
+        out.push((sym.clone(), name, rendered));
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Envoi de messages de progression
 // ---------------------------------------------------------------------------
@@ -491,6 +572,11 @@ pub fn gen_entry(
 
     let mut compiled_asm: Option<String> = None;
     let mut attempt = 0usize;
+    // Vrai si le crate autonome `gen.rs` a dû absorber des fonctions/modules du
+    // projet : son asm appelle alors des copies `gen::…` dont les symboles
+    // n'existent pas dans le vrai crate. Dans ce cas, on préfère le chemin B
+    // (compilation du crate entier), qui garde les vrais symboles.
+    let mut injected_project = false;
     // Dossier temporaire unique par génération : deux conversions lancées en
     // parallèle (GUI, sous-agents) ne se suppriment plus mutuellement.
     let unique = std::time::SystemTime::now()
@@ -547,6 +633,7 @@ pub fn gen_entry(
                     standalone.push_str("\n\n");
                     standalone.push_str(&fn_def);
                     resolved = true;
+                    injected_project = true;
                 }
             }
         }
@@ -555,6 +642,7 @@ pub fn gen_entry(
                 if let Some(mod_text) = find_module_file(dir, &missing_mod) {
                     standalone.push_str(&format!("\n\nmod {} {{\n{}\n}}\n", missing_mod, mod_text));
                     resolved = true;
+                    injected_project = true;
                 }
             }
         }
@@ -566,20 +654,22 @@ pub fn gen_entry(
         break;
     }
 
-    // ── Chemin A : compilation isolée réussie ──
-    if let Some(asm_text) = compiled_asm {
+    // ── Chemin A : compilation isolée réussie, sans injection projet ──
+    if let Some(asm_text) = compiled_asm.filter(|_| !injected_project) {
         let body0 = extract_function_asm(&asm_text, &symbol)
             .ok_or_else(|| anyhow!("corps assembleur introuvable pour {symbol}"))?;
         let texts = [asm_text.as_str()];
         let index = AsmIndex::new(&texts);
         let (body, data, external) = finalize_asm(&index, &body0, &candidate.fn_name, strict)?;
         let calls = collect_calls(&body0);
+        let project_shims = build_project_shims(&src, &symbol, &external);
         let entry = GenFn {
             fn_name: base_name.clone(),
             symbol: symbol.clone(),
             body: body.clone(),
             data,
             external,
+            project_shims,
             start,
             end,
             sig: sig.clone(),
@@ -621,12 +711,15 @@ pub fn gen_entry(
         cfg,
     )?;
     let calls = collect_calls(&body);
+    let symbol = format!("{}_0ass_asm", base_name);
+    let project_shims = build_project_shims(&src, &symbol, &external);
     let entry = GenFn {
         fn_name: base_name.clone(),
-        symbol: format!("{}_0ass_asm", base_name),
+        symbol,
         body: body.clone(),
         data,
         external,
+        project_shims,
         start,
         end,
         sig: sig.clone(),
@@ -764,4 +857,43 @@ pub fn build_crate_asm(crate_root: &Path, cfg: &GenConfig) -> Result<(), String>
         }
     }
     Err(last.unwrap_or_else(|| "compilation impossible".to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mangled_tail_parses_legacy_length_prefixes() {
+        assert_eq!(
+            mangled_tail("_RNvNtCsaMsNkGryjXS_12zeroass_core4scan11starts_with").as_deref(),
+            Some("starts_with")
+        );
+        assert_eq!(
+            mangled_tail("_RNvNtCsaMsNkGryjXS_12zeroass_core4scan19mask_range_0ass_asm").as_deref(),
+            Some("mask_range_0ass_asm")
+        );
+        assert_eq!(
+            mangled_tail("_RNvNtNtCshMZDxP1FGp6_4core3str4iter8Iterator4next").as_deref(),
+            Some("next")
+        );
+    }
+
+    #[test]
+    fn project_shims_call_the_real_helper() {
+        let src = "fn foo(a: u32) -> u32 { a }\n\nfn helper(x: u32) -> u32 { x + 1 }\n";
+        let external = vec!["_RNvNtCsaMsNkGryjXS_12zeroass_core6module6helper".to_string()];
+        let shims = build_project_shims(src, "foo_0ass_asm", &external);
+        assert_eq!(shims.len(), 1, "{shims:?}");
+        assert!(shims[0].1.ends_with("_shim_helper"), "{shims:?}");
+        assert!(shims[0].2.contains("helper(x)"), "{shims:?}");
+    }
+
+    #[test]
+    fn project_shims_skip_the_converted_function_itself() {
+        let src = "fn foo(a: u32) -> u32 { a }\n";
+        let external = vec!["_RNvNtCsaMsNkGryjXS_12zeroass_core6module3foo".to_string()];
+        let shims = build_project_shims(src, "foo_0ass_asm", &external);
+        assert!(shims.is_empty(), "{shims:?}");
+    }
 }
