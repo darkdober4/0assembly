@@ -36,8 +36,8 @@ pub fn naked_asm_block(body: &str, symbol: &str) -> String {
     out
 }
 
-/// Construit le remplacement d'une fonction : repli portable (corps d'origine)
-/// + implémentation `naked_asm!` pour l'architecture courante + wrapper qui
+/// Construit le remplacement d'une fonction : repli portable (corps d'origine),
+/// implémentation `naked_asm!` pour l'architecture courante, puis wrapper qui
 /// conserve la signature publique.
 pub fn build_replacement(entry: &GenFn, arch: &str, cfg: &GenConfig) -> String {
     let sig = &entry.sig;

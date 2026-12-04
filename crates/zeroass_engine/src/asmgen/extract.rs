@@ -494,7 +494,7 @@ pub fn extract_type_defs_in_dir(
                             && words.next() == Some(name.as_str())
                     })
                 });
-                let is_source = source_file.map_or(false, |sf| path == sf);
+                let is_source = source_file.is_some_and(|sf| path == sf);
                 files.push((defines_seed, is_source, path, text));
             }
         }

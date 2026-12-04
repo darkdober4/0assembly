@@ -8,8 +8,8 @@ use std::sync::mpsc::{Receiver, Sender};
 
 use eframe::egui;
 use zeroass_core::manifest::{Manifest, ManifestProject, Status, TargetInfo};
+use zeroass_engine::asmgen::{self, clear_progress_messages, progress_messages};
 use zeroass_engine::campaign::{self, CampaignOptions};
-use zeroass_engine::asmgen::{self, progress_messages, clear_progress_messages};
 use zeroass_engine::suggest::suggest;
 
 /// Résultat d'une tâche exécutée en arrière-plan.
@@ -182,9 +182,7 @@ impl App {
                         },
                     }
                 }
-                Task::Asm { id } => {
-                    run_asm_task(&project, report_dir.as_ref(), &id, false, &label)
-                }
+                Task::Asm { id } => run_asm_task(&project, report_dir.as_ref(), &id, false, &label),
                 Task::Export { id } => {
                     run_asm_task(&project, report_dir.as_ref(), &id, true, &label)
                 }
@@ -239,20 +237,20 @@ impl App {
                         message: "aucun rapport".into(),
                         manifest: None,
                     },
-                    Some(dir) => match zeroass_engine::measure::measure_candidate(
-                        &project, &dir, &id,
-                    ) {
-                        Ok(o) => TaskResult {
-                            label: label.to_string(),
-                            message: o.message,
-                            manifest: None,
-                        },
-                        Err(e) => TaskResult {
-                            label: label.to_string(),
-                            message: format!("échec : {e}"),
-                            manifest: None,
-                        },
-                    },
+                    Some(dir) => {
+                        match zeroass_engine::measure::measure_candidate(&project, &dir, &id) {
+                            Ok(o) => TaskResult {
+                                label: label.to_string(),
+                                message: o.message,
+                                manifest: None,
+                            },
+                            Err(e) => TaskResult {
+                                label: label.to_string(),
+                                message: format!("échec : {e}"),
+                                manifest: None,
+                            },
+                        }
+                    }
                 },
             };
             let _ = tx.send(result);
@@ -313,12 +311,13 @@ impl eframe::App for App {
         // 1. Récupération des résultats des tâches.
         while let Ok(result) = self.rx.try_recv() {
             self.busy = None;
-            self.status = format!("{} : {}", result.label, result.message);
-            self.compile_progress = 1.0;
             if let Some(m) = result.manifest {
                 self.manifest = m;
-                self.reload();
             }
+            // Relit le rapport : mesure/asm/pgo modifient le manifeste sur disque.
+            self.reload();
+            self.status = format!("{} : {}", result.label, result.message);
+            self.compile_progress = 1.0;
             // Rafraîchit l'autonomie (écrite par l'export en lot).
             if let Some(dir) = self.report_dir.clone() {
                 self.load_autonomy(&dir);
@@ -540,8 +539,7 @@ impl eframe::App for App {
                                     .on_hover_text(&a.note);
                                 }
                                 None => {
-                                    ui.label("")
-                                        .on_hover_text("lance « Exporter tout »");
+                                    ui.label("").on_hover_text("lance « Exporter tout »");
                                 }
                             }
                         });
@@ -563,7 +561,10 @@ impl eframe::App for App {
                 ui.label(format!("Risque : {:?}", c.risk));
                 ui.separator();
                 ui.label(format!("Raison : {}", c.strategy_reason));
-                ui.label(format!("Mesure : {} ms", c.runtime_share_pct.unwrap_or(0.0)));
+                ui.label(match c.runtime_share_pct {
+                    Some(share) => format!("Part runtime : {share:.1} %"),
+                    None => "Part runtime : n/d (profilage absent)".into(),
+                });
             } else {
                 ui.label("Sélectionnez un candidat dans la liste de gauche.");
             }

@@ -264,7 +264,7 @@ pub fn sig_type_names(sig: &FnSig) -> Vec<String> {
             if tok.len() >= 2
                 && upper
                 && !RUST_KEYWORDS.contains(&tok)
-                && !out.iter().any(|x: &String| x == &tok)
+                && !out.iter().any(|x: &String| x == tok)
             {
                 out.push(tok.to_string());
             }
@@ -291,7 +291,7 @@ pub fn referenced_type_names(sig: &FnSig) -> Vec<String> {
             if t.len() >= 2
                 && upper
                 && !RUST_KEYWORDS.contains(&t)
-                && !out.iter().any(|x: &String| x == &t)
+                && !out.iter().any(|x: &String| x == t)
             {
                 out.push(t.to_string());
             }

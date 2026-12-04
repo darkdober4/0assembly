@@ -92,7 +92,9 @@ pub fn measure_candidate(project: &Path, report_dir: &Path, id: &str) -> Result<
 
     // 5. Décision : on ne garde que si c'est fiable et significatif.
     let reliable = cmp.mad_pct <= 5.0;
-    let kept = reliable && cmp.significant && cmp.local_gain_pct > 0.0;
+    let min_global = profile.asm.min_global_gain_pct;
+    let below_global = below_min_global(measurement.global_gain_pct, min_global);
+    let kept = reliable && cmp.significant && cmp.local_gain_pct > 0.0 && !below_global;
     let message = if !reliable {
         let _ = std::fs::write(&src_path, &original);
         let _ = build(project, &build_cmd);
@@ -110,9 +112,14 @@ pub fn measure_candidate(project: &Path, report_dir: &Path, id: &str) -> Result<
     } else if cmp.local_gain_pct <= 0.0 {
         let _ = std::fs::write(&src_path, &original);
         let _ = build(project, &build_cmd);
+        format!("régression {:+.1} % : source restaurée", cmp.local_gain_pct)
+    } else if below_global {
+        let _ = std::fs::write(&src_path, &original);
+        let _ = build(project, &build_cmd);
         format!(
-            "régression {:+.1} % : source restaurée",
-            cmp.local_gain_pct
+            "gain global estimé {:+.2} % < seuil {:.2} % : source restaurée",
+            measurement.global_gain_pct.unwrap_or(0.0),
+            min_global.unwrap_or(0.0)
         )
     } else {
         format!(
@@ -136,6 +143,14 @@ pub fn measure_candidate(project: &Path, report_dir: &Path, id: &str) -> Result<
     })
 }
 
+/// Vrai si l'impact global mesuré est sous le seuil configuré.
+///
+/// Le seuil ne s'applique que si la part de runtime est connue : sans elle,
+/// `global_gain_pct` vaut `None` et on ne refuse pas la conversion.
+fn below_min_global(global: Option<f64>, min: Option<f64>) -> bool {
+    matches!((global, min), (Some(g), Some(m)) if g < m)
+}
+
 /// Construit le projet ; renvoie une erreur si la commande échoue.
 fn build(project: &Path, command: &str) -> Result<()> {
     let start = Instant::now();
@@ -153,7 +168,12 @@ fn build(project: &Path, command: &str) -> Result<()> {
 
 /// Exécute les vérifications `[verify]` du profil.
 fn verify(profile: &ProjectProfile, project: &Path) -> Result<()> {
-    for cmd in profile.verify.check.iter().chain(profile.verify.test.iter()) {
+    for cmd in profile
+        .verify
+        .check
+        .iter()
+        .chain(profile.verify.test.iter())
+    {
         let (code, text) = CommandSpec::new(cmd, project).run()?;
         if code != 0 {
             let tail: Vec<&str> = text.lines().rev().take(8).collect();
@@ -254,6 +274,16 @@ mod tests {
     }
 
     #[test]
+    fn global_threshold_rejects_small_impact() {
+        assert!(below_min_global(Some(0.4), Some(1.0)));
+        assert!(!below_min_global(Some(2.0), Some(1.0)));
+        // Sans part runtime connue, on ne refuse jamais.
+        assert!(!below_min_global(None, Some(1.0)));
+        // Seuil à 0 : désactivé.
+        assert!(!below_min_global(Some(0.0), Some(0.0)));
+    }
+
+    #[test]
     fn persist_measurement_updates_status_and_compatibility() {
         let dir = std::env::temp_dir().join(format!("0ass-measure-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -281,7 +311,10 @@ mod tests {
         let c = &back.candidates[0];
         assert_eq!(c.status, Status::Rejected);
         assert!(!c.compatibility.compatible);
-        assert_eq!(c.compatibility.reason.as_deref(), Some("gain sous le seuil"));
+        assert_eq!(
+            c.compatibility.reason.as_deref(),
+            Some("gain sous le seuil")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

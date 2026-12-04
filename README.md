@@ -77,6 +77,7 @@ test  = ["cargo test"]        # le comportement est stable ?
 target_cpu = "generic"        # generic | native (AVX2/FMA)
 full_export = false
 keep_fallback = false
+min_global_gain_pct = 1.0     # refuser un gain global estimé sous 1 % (0.0 = off)
 ```
 
 ## Les quatre actions de l'interface
@@ -148,6 +149,11 @@ Protocole : médiane, MAD, effet minimum détectable (MDE).
 | sinon | source restaurée |
 
 Compter 30 exécutions minimum.
+
+Quand `[run]` est renseigné, le scan profile aussi le projet (compteurs PGO,
+via `llvm-profdata`) pour estimer la part de runtime de chaque fonction. Cette
+part alimente l'impact global et la suggestion de cible. `--no-bench` désactive
+banc **et** profilage (scan statique seul).
 
 ## PGO (optimisation par profil)
 

@@ -767,6 +767,9 @@ pub fn scan_source(src: &str, rel_path: &str, language: &LangProfile) -> Vec<Sca
 pub fn scan_project(root: &Path, options: &ScanOptions) -> Vec<ScanHit> {
     let excludes: HashSet<&str> = options.excludes.iter().map(|s| s.as_str()).collect();
     let mut hits = Vec::new();
+    // Répertoires déjà parcourus (canoniques) : évite les boucles de liens
+    // symboliques et les doublons entre racines.
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
 
     for scan_root in &options.roots {
         let target = if scan_root.is_absolute() {
@@ -778,7 +781,8 @@ pub fn scan_project(root: &Path, options: &ScanOptions) -> Vec<ScanHit> {
             collect_file(&target, root, &mut hits);
             continue;
         }
-        let mut stack = vec![target];
+        let mut stack = vec![target.clone()];
+        seen_dirs.insert(target.canonicalize().unwrap_or_else(|_| target.clone()));
         while let Some(dir) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
@@ -788,7 +792,10 @@ pub fn scan_project(root: &Path, options: &ScanOptions) -> Vec<ScanHit> {
                 let name = entry.file_name().to_string_lossy().to_string();
                 if path.is_dir() {
                     if !excludes.contains(name.as_str()) {
-                        stack.push(path);
+                        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+                        if seen_dirs.insert(canonical) {
+                            stack.push(path);
+                        }
                     }
                 } else {
                     collect_file(&path, root, &mut hits);

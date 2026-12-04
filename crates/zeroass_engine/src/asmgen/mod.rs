@@ -79,8 +79,6 @@ pub struct AsmOutcome {
     pub arch: String,
 }
 
-/// Une fonction dont on a généré l'implémentation assembleur.
-
 /// Signature analysée d'une fonction.
 #[derive(Debug, Clone)]
 pub struct FnSig {

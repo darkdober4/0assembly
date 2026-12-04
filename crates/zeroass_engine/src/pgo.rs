@@ -262,6 +262,14 @@ fn shell_timeout(
             break (status.code().unwrap_or(-1), false);
         }
         if start.elapsed().as_secs() >= secs {
+            // `child.kill()` ne tue que le shell : sur Windows, tuer l'arbre
+            // entier, sinon le programme lancé continue en arrière-plan.
+            #[cfg(windows)]
+            {
+                let _ = Command::new("taskkill")
+                    .args(["/PID", &child.id().to_string(), "/T", "/F"])
+                    .output();
+            }
             let _ = child.kill();
             let _ = child.wait();
             break (-1, true);
@@ -482,13 +490,21 @@ pub fn run_pgo_capture(project: &Path, report_dir: Option<&Path>) -> Result<PgoO
         progress("PGO (capture) : build de référence…");
         build(project, &build_cmd, &with_tc(vec![]))?;
         progress("PGO (capture) : mesure de référence…");
-        Some(runner::measure(&CommandSpec::new(&measure_cmd, project), warmup, runs)?)
+        Some(runner::measure(
+            &CommandSpec::new(&measure_cmd, project),
+            warmup,
+            runs,
+        )?)
     };
 
     // 2. Build instrumenté.
     progress("PGO (capture) : build instrumenté…");
     let gen_flag = format!("-Cprofile-generate={}", prof_dir.display());
-    build(project, &build_cmd, &with_tc(vec![("RUSTFLAGS".to_string(), gen_flag)]))?;
+    build(
+        project,
+        &build_cmd,
+        &with_tc(vec![("RUSTFLAGS".to_string(), gen_flag)]),
+    )?;
 
     // 3. Capture : on lance le programme pour l'utilisateur.
     progress("PGO (capture) : à vous — utilisez le programme, puis quittez-le…");
@@ -535,7 +551,9 @@ pub fn run_pgo_capture(project: &Path, report_dir: Option<&Path>) -> Result<PgoO
     for f in &profraw {
         merge.arg(f);
     }
-    let out = merge.output().with_context(|| "llvm-profdata introuvable")?;
+    let out = merge
+        .output()
+        .with_context(|| "llvm-profdata introuvable")?;
     if !out.status.success() {
         let _ = std::fs::copy(&backup, &binary);
         bail!(
@@ -547,7 +565,11 @@ pub fn run_pgo_capture(project: &Path, report_dir: Option<&Path>) -> Result<PgoO
     // 5. Rebuild optimisé.
     progress("PGO (capture) : rebuild optimisé…");
     let use_flag = format!("-Cprofile-use={}", merged.display());
-    if let Err(e) = build(project, &build_cmd, &with_tc(vec![("RUSTFLAGS".to_string(), use_flag)])) {
+    if let Err(e) = build(
+        project,
+        &build_cmd,
+        &with_tc(vec![("RUSTFLAGS".to_string(), use_flag)]),
+    ) {
         let _ = std::fs::copy(&backup, &binary);
         bail!("rebuild PGO en échec, binaire restauré : {e}");
     }
@@ -773,7 +795,9 @@ pub fn run_pgo(project: &Path, report_dir: Option<&Path>) -> Result<PgoOutcome> 
     for f in &profraw {
         merge.arg(f);
     }
-    let out = merge.output().with_context(|| "llvm-profdata introuvable")?;
+    let out = merge
+        .output()
+        .with_context(|| "llvm-profdata introuvable")?;
     if !out.status.success() {
         bail!(
             "llvm-profdata merge a échoué :\n{}",
@@ -802,8 +826,7 @@ pub fn run_pgo(project: &Path, report_dir: Option<&Path>) -> Result<PgoOutcome> 
     } else {
         "PGO"
     };
-    let binary = resolve_binary(project, &profile)
-        .and_then(|bin| tagged_copy(&bin, suffix).ok());
+    let binary = resolve_binary(project, &profile).and_then(|bin| tagged_copy(&bin, suffix).ok());
 
     // 6. Mesure après.
     progress("PGO : mesure finale…");
@@ -957,7 +980,9 @@ pub fn share_by_function(
     for f in &profraw {
         merge.arg(f);
     }
-    let out = merge.output().with_context(|| "llvm-profdata introuvable")?;
+    let out = merge
+        .output()
+        .with_context(|| "llvm-profdata introuvable")?;
     if !out.status.success() {
         bail!(
             "profilage : llvm-profdata merge a échoué :\n{}",

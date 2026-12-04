@@ -130,11 +130,8 @@ pub fn summary(manifest: &Manifest) -> String {
                 );
                 match m.global_gain_pct {
                     Some(g) => {
-                        let _ = writeln!(
-                            out,
-                            "- **Impact global estimé** : {:+.2} % du runtime",
-                            g
-                        );
+                        let _ =
+                            writeln!(out, "- **Impact global estimé** : {:+.2} % du runtime", g);
                     }
                     None => {
                         let _ = writeln!(

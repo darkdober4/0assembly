@@ -27,7 +27,7 @@ pub struct ProjectProfile {
 }
 
 /// Réglages de la génération assembleur.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AsmInfo {
     /// Jeu d'instructions pour l'extraction de l'assembleur :
     /// `generic` (défaut, portable) ou `native` (AVX2/FMA… de la machine,
@@ -46,6 +46,26 @@ pub struct AsmInfo {
     /// restaurée.
     #[serde(default)]
     pub keep_fallback: bool,
+    /// Seuil minimal de gain global estimé (%), en dessous duquel la conversion
+    /// est refusée même si le gain local est élevé. `0.0` désactive le seuil.
+    /// Le seuil ne s'applique que si la part de runtime est connue (profilage).
+    #[serde(default = "default_min_global_gain")]
+    pub min_global_gain_pct: Option<f64>,
+}
+
+impl Default for AsmInfo {
+    fn default() -> Self {
+        AsmInfo {
+            target_cpu: None,
+            full_export: false,
+            keep_fallback: false,
+            min_global_gain_pct: default_min_global_gain(),
+        }
+    }
+}
+
+fn default_min_global_gain() -> Option<f64> {
+    Some(1.0)
 }
 
 /// Commandes de vérification exécutées avant et après chaque réécriture.
@@ -259,5 +279,17 @@ test = ["cargo test"]
         assert_eq!(p.verify.check.len(), 1);
         assert_eq!(p.verify.test, vec!["cargo test".to_string()]);
         assert!(p.has_verification());
+    }
+
+    #[test]
+    fn global_gain_threshold_defaults_to_one_percent() {
+        // Profil absent du fichier : le seuil par défaut s'applique.
+        let p: ProjectProfile = toml::from_str("").unwrap();
+        assert_eq!(p.asm.min_global_gain_pct, Some(1.0));
+        // `load_or_default` (aucun 0ass.toml) doit être cohérent.
+        assert_eq!(ProjectProfile::default().asm.min_global_gain_pct, Some(1.0));
+        // 0.0 désactive explicitement le seuil.
+        let off: ProjectProfile = toml::from_str("[asm]\nmin_global_gain_pct = 0.0\n").unwrap();
+        assert_eq!(off.asm.min_global_gain_pct, Some(0.0));
     }
 }

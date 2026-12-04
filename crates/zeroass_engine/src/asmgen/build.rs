@@ -406,6 +406,7 @@ pub fn send_progress(progress: Option<Arc<Mutex<Vec<String>>>>, msg: &str) {
 // ---------------------------------------------------------------------------
 
 /// Génère l'implémentation asm d'une fonction et de ses dépendances.
+#[allow(clippy::too_many_arguments)]
 pub fn gen_entry(
     project: &Path,
     manifest: &Manifest,
@@ -727,7 +728,7 @@ pub fn crate_targets(crate_root: &Path) -> Vec<Vec<String>> {
             let name = t["name"].as_str().unwrap_or("");
             if kinds.iter().any(|k| k.starts_with("lib")) {
                 targets.push(vec!["--lib".to_string()]);
-            } else if kinds.iter().any(|k| *k == "bin") && !name.is_empty() {
+            } else if kinds.contains(&"bin") && !name.is_empty() {
                 bins.push(vec!["--bin".to_string(), name.to_string()]);
             }
         }

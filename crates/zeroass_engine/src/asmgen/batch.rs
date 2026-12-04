@@ -240,6 +240,7 @@ pub fn culprit_from_error(
 
 /// Extrait et écrit les artefacts des candidats **du build qui vient d'avoir
 /// lieu** (les fichiers `.s` sont écrasés à chaque compilation).
+#[allow(clippy::too_many_arguments)]
 pub fn batch_extract(
     root: &Path,
     items: &[&BatchItem],

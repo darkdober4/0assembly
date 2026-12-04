@@ -28,7 +28,7 @@ OPTIONS COMMUNS
   --project <chemin>    Racine du projet (défaut : répertoire courant)
   --report <chemin>     Dossier de rapport (défaut : %LOCALAPPDATA%/0ass/reports/<projet>)
   --json                Sortie JSON (report)
-  --no-bench            Ne pas exécuter le banc (scan statique seul)
+  --no-bench            Ne pas exécuter le banc ni le profilage (scan statique seul)
   --runs <n>            Nombre d'exécutions mesurées (défaut : 30)
   --help                Cette aide
 ";
@@ -42,7 +42,11 @@ fn main() {
 
 fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(|a| a == "--version" || a == "-V").unwrap_or(false) {
+    if args
+        .first()
+        .map(|a| a == "--version" || a == "-V")
+        .unwrap_or(false)
+    {
         println!("0ass {}", zeroass_core::VERSION);
         return Ok(());
     }
@@ -81,7 +85,7 @@ fn command_help(command: &str) -> String {
             "  0ass scan [--project <chemin>] [--no-bench]
 
   Scanne le projet, écrit le rapport hors du projet.
-  --no-bench : scan statique seul, sans exécution du banc."
+  --no-bench : scan statique seul, sans banc ni profilage."
         }
         "report" => {
             "  0ass report [--project <chemin>] [--json]
@@ -102,7 +106,7 @@ OPTIONS COMMUNS
   --project <chemin>    Racine du projet (défaut : répertoire courant)
   --report <chemin>     Dossier de rapport
   --json                Sortie JSON (report)
-  --no-bench            Ne pas exécuter le banc
+  --no-bench            Ne pas exécuter le banc ni le profilage
   --runs <n>            Nombre d'exécutions mesurées (défaut : 30)"
     )
 }
@@ -198,6 +202,7 @@ runs = 30
 # target_cpu = "generic"
 # full_export = false   # true = écrire aussi le remplacement des fonctions non autonomes
 # keep_fallback = false # true = garder le repli compilé (résout les appels externes)
+# min_global_gain_pct = 1.0 # refuser un gain global estimé sous 1 % (0.0 = désactivé)
 
 # [profile]
 # linux = "perf record -g -- cargo bench"

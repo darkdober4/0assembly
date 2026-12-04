@@ -78,7 +78,22 @@ pub fn run(options: &CampaignOptions) -> Result<Campaign> {
     };
     let hits = scan::scan_project(root, &scan_options);
     let total_score: f64 = hits.iter().map(|h| h.score).sum();
-    let (candidates, rejected) = build_candidates(&hits, total_score, root);
+    // Profilage (si le projet est mesurable) : part de runtime par fonction.
+    // `--no-bench` = scan statique seul, donc ni banc ni profilage. Le
+    // profilage suppose un projet Cargo (build instrumenté `-Cprofile-generate`).
+    let can_profile = root.join("Cargo.toml").is_file();
+    let shares = if options.skip_bench || !profile.is_measurable() || !can_profile {
+        None
+    } else {
+        match crate::pgo::share_by_function(root, None) {
+            Ok(shares) => Some(shares),
+            Err(e) => {
+                eprintln!("profilage ignoré : {e}");
+                None
+            }
+        }
+    };
+    let (candidates, rejected) = build_candidates(&hits, total_score, root, shares.as_ref());
 
     // 2. Mesure du banc global (si le projet est mesurable).
     let bench = if options.skip_bench || !profile.is_measurable() {
@@ -142,13 +157,12 @@ fn build_candidates(
     hits: &[ScanHit],
     total_score: f64,
     project_root: &Path,
+    shares: Option<&std::collections::BTreeMap<String, f64>>,
 ) -> (Vec<Candidate>, Vec<RejectedCandidate>) {
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut rejected: Vec<RejectedCandidate> = Vec::new();
-    let mut next = 1usize;
-    for h in hits {
+    for (next, h) in (1usize..).zip(hits.iter()) {
         let id = format!("A{next}");
-        next += 1;
         let path = project_root.join(&h.rel_path);
         let src = match std::fs::read_to_string(&path) {
             Ok(src) => src,
@@ -192,7 +206,7 @@ fn build_candidates(
             lang: h.lang.clone(),
             start_line: h.start_line,
             end_line: h.end_line,
-            runtime_share_pct: None,
+            runtime_share_pct: shares.and_then(|m| m.get(&h.fn_name).copied()),
             hotness_estimate: (share * 10.0).min(100.0),
             detected: h.signals.clone(),
             strategy: strat.id.to_string(),
@@ -388,11 +402,14 @@ mod tests {
                 ..Default::default()
             },
         }];
-        let (candidates, rejected) = build_candidates(&hits, 5.0, &dir);
+        let mut shares = std::collections::BTreeMap::new();
+        shares.insert("f".to_string(), 12.5);
+        let (candidates, rejected) = build_candidates(&hits, 5.0, &dir, Some(&shares));
         assert_eq!(candidates.len(), 1);
         assert!(rejected.is_empty(), "aucun rejet attendu : {rejected:?}");
         assert_eq!(candidates[0].id, "A1");
         assert_eq!(candidates[0].strategy, "alloc_hoist");
+        assert_eq!(candidates[0].runtime_share_pct, Some(12.5));
         assert!(candidates[0].risk.review_required);
     }
 
@@ -417,7 +434,7 @@ mod tests {
                 ..Default::default()
             },
         }];
-        let (candidates, rejected) = build_candidates(&hits, 5.0, &dir);
+        let (candidates, rejected) = build_candidates(&hits, 5.0, &dir, None);
         assert!(candidates.is_empty());
         assert_eq!(rejected.len(), 1);
         assert_eq!(rejected[0].id, "A1");
