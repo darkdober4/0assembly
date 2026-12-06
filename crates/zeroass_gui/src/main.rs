@@ -9,7 +9,7 @@ use std::sync::mpsc::{Receiver, Sender};
 
 use anyhow::{Context, Result};
 use eframe::egui;
-use zeroass_core::manifest::{Manifest, ManifestProject, Status, TargetInfo};
+use zeroass_core::manifest::{Candidate, Manifest, ManifestProject, Status, TargetInfo};
 use zeroass_engine::asmgen::{self, clear_progress_messages, progress_messages};
 use zeroass_engine::campaign;
 use zeroass_engine::suggest::suggest;
@@ -530,12 +530,38 @@ impl eframe::App for App {
                 if ui
                     .add(egui::Button::new("Suggérer"))
                     .on_hover_text(
-                        "Choisit le candidat en attente de revue au gain estimé le plus haut",
+                        "Choisit le candidat autonome en attente de revue au gain estimé le \
+                         plus haut (ignorés : les candidats marqués asm ✗ par « Exporter tout »)",
                     )
                     .clicked()
                 {
-                    let suggestion = suggest(&self.manifest.candidates);
-                    self.status = suggestion.rationale.clone();
+                    // L'autonomie n'est connue qu'après « Exporter tout ».
+                    // Tant qu'elle est inconnue, le candidat reste proposable.
+                    let candidates: Vec<Candidate> = self
+                        .manifest
+                        .candidates
+                        .iter()
+                        .filter(|c| {
+                            self.autonomy
+                                .get(&c.id)
+                                .map_or(true, |a| a.autonomous)
+                        })
+                        .cloned()
+                        .collect();
+                    let pending = self
+                        .manifest
+                        .candidates
+                        .iter()
+                        .filter(|c| c.status == Status::Review)
+                        .count();
+                    let suggestion = suggest(&candidates);
+                    self.status = if suggestion.candidate_id.is_none() && pending > 0 {
+                        "Heuristique : aucun candidat autonome en attente — lancez \
+                         « Exporter tout » pour connaître l'autonomie"
+                            .to_string()
+                    } else {
+                        suggestion.rationale.clone()
+                    };
                     if let Some(id) = &suggestion.candidate_id {
                         if let Some(idx) = self.manifest.candidates.iter().position(|c| &c.id == id)
                         {
