@@ -220,14 +220,26 @@ pub fn build_crate_and_extract(
         progress.clone(),
         "Compilation du crate pour extraire l'assembleur (cargo rustc --emit asm)...",
     );
-    let mut last_err: Option<anyhow::Error> = None;
+    let mut errors: Vec<anyhow::Error> = Vec::new();
     for target in crate_targets(crate_root) {
         match build_and_extract_once(crate_root, symbol, fn_name, &target, strict, cfg) {
             Ok(res) => return Ok(res),
-            Err(e) => last_err = Some(e),
+            Err(e) => errors.push(e),
         }
     }
-    Err(last_err.unwrap_or_else(|| anyhow!("extraction impossible pour {symbol}")))
+    // Une cible qui compile mais ne contient pas le symbole ne doit pas masquer
+    // une vraie erreur (compilation, appels externes, extraction) d'une autre
+    // cible. On préfère la première erreur significative.
+    if let Some(i) = errors
+        .iter()
+        .position(|e| !e.to_string().contains("symbole"))
+    {
+        return Err(errors.swap_remove(i));
+    }
+    match errors.pop() {
+        Some(e) => Err(e),
+        None => Err(anyhow!("extraction impossible pour {symbol}")),
+    }
 }
 
 pub fn build_and_extract_once(
@@ -253,7 +265,10 @@ pub fn build_and_extract_once(
         let stderr = String::from_utf8_lossy(&out.stderr);
         let tail: Vec<&str> = stderr.lines().rev().take(15).collect();
         let tail = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
-        bail!("échec de la compilation du crate pour {fn_name} :\n{tail}");
+        bail!(
+            "échec de la compilation du crate pour {fn_name} (cible {}) :\n{tail}",
+            target.join(" ")
+        );
     }
 
     let target_dir = cargo_target_dir(crate_root).unwrap_or_else(|| crate_root.join("target"));
@@ -271,12 +286,17 @@ pub fn build_and_extract_once(
     let index = AsmIndex::new(&all);
     let asm_text = index.find(symbol).ok_or_else(|| {
         anyhow!(
-            "symbole {symbol} introuvable dans l'asm du crate (recherché sous {})",
+            "symbole {symbol} introuvable dans l'asm du crate (cible {}, recherché sous {})",
+            target.join(" "),
             target_dir.display()
         )
     })?;
-    let body = extract_symbol_from_asm(asm_text, symbol)
-        .ok_or_else(|| anyhow!("corps assembleur introuvable pour {symbol}"))?;
+    let body = extract_symbol_from_asm(asm_text, symbol).ok_or_else(|| {
+        anyhow!(
+            "corps assembleur introuvable pour {symbol} (cible {})",
+            target.join(" ")
+        )
+    })?;
     finalize_asm(&index, &body, fn_name, strict)
 }
 
@@ -833,6 +853,17 @@ pub fn crate_targets(crate_root: &Path) -> Vec<Vec<String>> {
             continue;
         }
         for t in p["targets"].as_array().into_iter().flatten() {
+            // Cible conditionnelle (`required-features = ["gateway"]`) : sans
+            // demander la feature, Cargo refuse la compilation
+            // (« target ... requires the features »). 0ass ne doit pas
+            // l'imposer : on ignore ces cibles optionnelles.
+            let required = t["required-features"]
+                .as_array()
+                .map(|a| !a.is_empty())
+                .unwrap_or(false);
+            if required {
+                continue;
+            }
             let kinds: Vec<&str> = t["kind"]
                 .as_array()
                 .map(|a| a.iter().filter_map(|k| k.as_str()).collect())
@@ -914,5 +945,44 @@ mod tests {
         let external = vec!["_RNvNtCsaMsNkGryjXS_12zeroass_core6module3foo".to_string()];
         let shims = build_project_shims(src, "foo_0ass_asm", &external);
         assert!(shims.is_empty(), "{shims:?}");
+    }
+
+    #[test]
+    fn gated_bin_targets_are_skipped() {
+        let dir = std::env::temp_dir().join(format!("0ass-targets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(dir.join("src/gw.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            r#"[package]
+name = "tmp_targets"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "ok"
+path = "src/main.rs"
+
+[[bin]]
+name = "gw"
+path = "src/gw.rs"
+required-features = ["gateway"]
+
+[features]
+gateway = []
+"#,
+        )
+        .unwrap();
+        let targets = crate_targets(&dir);
+        let ok = vec!["--bin".to_string(), "ok".to_string()];
+        let gw = vec!["--bin".to_string(), "gw".to_string()];
+        assert!(targets.contains(&ok), "{targets:?}");
+        assert!(
+            !targets.contains(&gw),
+            "cible conditionnelle non ignorée : {targets:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -52,8 +52,14 @@ pub fn measure_candidate(project: &Path, report_dir: &Path, id: &str) -> Result<
     let runs = profile.run.runs.max(10);
 
     let src_path = crate::asmgen::resolve_source_for(project, report_dir, id)?;
-    let original = std::fs::read_to_string(&src_path)
-        .with_context(|| format!("lecture de {}", src_path.display()))?;
+    let original = crate::asmgen::strip_shim(
+        &std::fs::read_to_string(&src_path)
+            .with_context(|| format!("lecture de {}", src_path.display()))?,
+    );
+    // Un shim d'extraction résiduel (arrêt brutal) est retiré du disque : le
+    // build de référence doit mesurer la vraie fonction, pas un shim mort.
+    std::fs::write(&src_path, &original)
+        .with_context(|| format!("écriture de {}", src_path.display()))?;
 
     // 1. Base : construire et mesurer.
     build(project, &build_cmd)?;

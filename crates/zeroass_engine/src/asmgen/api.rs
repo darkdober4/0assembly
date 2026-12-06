@@ -7,7 +7,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use zeroass_core::manifest::Manifest;
 use zeroass_core::profile::ProjectProfile;
 
-use super::build::{find_cargo_root_from, gen_entry, resolve_source_path, verify_link};
+use super::build::{find_cargo_root_from, gen_entry, resolve_source_path, strip_shim, verify_link};
 use super::parse::{check_candidate, locate_function, normalize_source, strip_all_portable};
 use super::rewrite::{build_replacement, rewrite_all};
 use super::{AsmOutcome, GenConfig, GenFn};
@@ -56,11 +56,16 @@ pub fn generate_inner(
         .ok_or_else(|| anyhow!("fichier source introuvable : {}", candidate.file))?;
     let src = std::fs::read_to_string(&src_path)
         .with_context(|| format!("lecture de {}", src_path.display()))?;
+    // Un shim d'extraction laissé par une exécution interrompue (arrêt brutal,
+    // plantage) ne doit pas être pris pour une conversion : on le retire avant
+    // l'analyse. Sans cela, « Mesurer » refuse la fonction comme « déjà
+    // convertie ».
+    let src = strip_shim(&src);
 
     let base_name = strip_all_portable(&candidate.fn_name);
 
     // Déjà convertie ? La fonction existe alors sous `<nom>_0ass_asm`.
-    if src.contains(&format!("fn {base_name}_0ass_asm")) {
+    if already_converted(&src, &base_name) {
         bail!(
             "{} est déjà convertie en assembleur — supprime le bloc 0ass pour recommencer",
             candidate.fn_name
@@ -189,4 +194,34 @@ pub fn generate_inner(
         asm_file: asm_out,
         arch,
     })
+}
+
+/// Vrai si la source contient une **vraie** conversion 0ass.
+///
+/// Le shim temporaire d'extraction porte lui aussi le suffixe `_0ass_asm` :
+/// il doit être retiré avant cet appel (voir `strip_shim`), sinon une
+/// extraction interrompue est confondue avec une conversion existante.
+fn already_converted(src: &str, base_name: &str) -> bool {
+    src.contains(&format!("fn {base_name}_0ass_asm"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leftover_extraction_shim_is_not_a_conversion() {
+        // Le marqueur est dans une chaîne sur une seule ligne : `strip_shim`
+        // ne doit traiter que les marqueurs en début de ligne.
+        let src = "fn f() {}\n\n\n// 0ass (temporaire) : shim d'extraction asm, retiré après compilation.\n#[no_mangle]\npub extern \"C\" fn f_0ass_asm() {}\n";
+        let cleaned = strip_shim(src);
+        assert_eq!(cleaned, "fn f() {}\n");
+        assert!(!already_converted(&cleaned, "f"));
+    }
+
+    #[test]
+    fn real_conversion_is_still_detected() {
+        let src = "fn f_0ass_asm() {}\n";
+        assert!(already_converted(src, "f"));
+    }
 }
