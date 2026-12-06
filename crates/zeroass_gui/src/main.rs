@@ -4,12 +4,14 @@
 //! chaque ligne de la table est un candidat, et c'est l'humain qui décide.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::mpsc::{Receiver, Sender};
 
+use anyhow::{Context, Result};
 use eframe::egui;
 use zeroass_core::manifest::{Manifest, ManifestProject, Status, TargetInfo};
 use zeroass_engine::asmgen::{self, clear_progress_messages, progress_messages};
-use zeroass_engine::campaign::{self, CampaignOptions};
+use zeroass_engine::campaign;
 use zeroass_engine::suggest::suggest;
 
 /// Résultat d'une tâche exécutée en arrière-plan.
@@ -159,30 +161,22 @@ impl App {
         self.compile_progress = 0.0;
         std::thread::spawn(move || {
             let result = match task {
-                Task::Scan { profile } => {
-                    let options = CampaignOptions {
-                        project_root: project.clone(),
-                        report_root: Some(report_root.clone()),
-                        skip_bench: false,
-                        profile_runtime: profile,
-                    };
-                    match campaign::run(&options) {
-                        Ok(campaign) => TaskResult {
-                            label: label.to_string(),
-                            message: format!(
-                                "{} candidat(s) — rapport : {}",
-                                campaign.manifest.candidates.len(),
-                                campaign.report_dir.display()
-                            ),
-                            manifest: Some(campaign.manifest),
-                        },
-                        Err(e) => TaskResult {
-                            label: label.to_string(),
-                            message: format!("échec : {e}"),
-                            manifest: None,
-                        },
+                Task::Scan { profile } => match run_scan_process(&project, &report_root, profile) {
+                    Ok(dir) => {
+                        let manifest = campaign::load_manifest(&dir).ok();
+                        let count = manifest.as_ref().map(|m| m.candidates.len()).unwrap_or(0);
+                        TaskResult {
+                            label: label.clone(),
+                            message: format!("{count} candidat(s) — rapport : {}", dir.display()),
+                            manifest,
+                        }
                     }
-                }
+                    Err(e) => TaskResult {
+                        label: label.clone(),
+                        message: format!("échec : {e:#}"),
+                        manifest: None,
+                    },
+                },
                 Task::Asm { id } => run_asm_task(&project, report_dir.as_ref(), &id, false, &label),
                 Task::Export { id } => {
                     run_asm_task(&project, report_dir.as_ref(), &id, true, &label)
@@ -287,6 +281,71 @@ fn run_asm_task(
         },
         manifest: None,
     }
+}
+
+/// Lance `0ass scan` dans un processus séparé.
+///
+/// Le scan parallèle (rayon) crée des threads qui attendent via
+/// `WaitOnAddress`. Dans un processus GUI, Windows 11 peut router cet appel
+/// vers `vertdll.dll` (runtime VBS) et le faire planter ; le CLI, lui, n'a pas
+/// de contexte OpenGL. Déléguer le scan isole donc l'interface d'un bug
+/// système/driver tout en gardant le scan parallèle.
+fn run_scan_process(project: &Path, report_root: &Path, profile: bool) -> Result<PathBuf> {
+    let cli = cli_binary().context(
+        "binaire 0ass introuvable : placez 0ass.exe à côté de l'interface ou dans le PATH",
+    )?;
+    let mut command = Command::new(cli);
+    command
+        .arg("scan")
+        .arg("--project")
+        .arg(project)
+        .arg("--report")
+        .arg(report_root);
+    if profile {
+        command.arg("--profile");
+    }
+    // Pas de fenêtre de console : la sortie est capturée pour le message d'erreur.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = command.output().context("lancement de 0ass scan")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if stderr.trim().is_empty() {
+            stdout
+        } else {
+            stderr
+        };
+        let last = detail
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("erreur inconnue");
+        anyhow::bail!("0ass scan a échoué : {last}");
+    }
+    campaign::latest_report(report_root).context("rapport introuvable après le scan")
+}
+
+/// Cherche le binaire CLI à côté de l'interface, puis dans `PATH`.
+fn cli_binary() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "0ass.exe" } else { "0ass" };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file())
+    })
 }
 
 fn status_label(status: Status) -> &'static str {
