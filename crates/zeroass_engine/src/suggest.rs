@@ -1,11 +1,15 @@
 //! Suggestion heuristique de cible de réécriture.
 //!
 //! Aucun appel à un modèle de langage : on classe les candidats en attente de
-//! revue par **impact global attendu** (gain local × part de runtime). La
-//! décision finale reste portée par l'humain via le bouton « Assembleur ».
+//! revue par **impact global attendu** (gain local × part de runtime) quand une
+//! mesure existe, sinon par **potentiel** (part de runtime ou indice statique).
+//! La décision finale reste portée par l'humain via le bouton « Assembleur ».
+//!
+//! Une optimisation non mesurée n'est pas une optimisation : sans mesure, la
+//! suggestion ne fabrique pas de pourcentage de gain. Elle indique la fourchette
+//! de la stratégie et renvoie vers « Mesurer ».
 
 use zeroass_core::manifest::{Candidate, Status};
-use zeroass_core::strategy;
 
 /// Suggestion de réécriture.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,7 +22,7 @@ pub struct Suggestion {
     pub rationale: String,
 }
 
-/// Choisit le candidat en attente de revue au plus fort impact global attendu.
+/// Choisit le candidat en attente de revue au plus fort impact estimé.
 pub fn suggest(candidates: &[Candidate]) -> Suggestion {
     let pending: Vec<&Candidate> = candidates
         .iter()
@@ -37,15 +41,7 @@ pub fn suggest(candidates: &[Candidate]) -> Suggestion {
         return Suggestion {
             candidate_id: Some(best.id.clone()),
             strategy: Some(best.strategy.clone()),
-            rationale: format!(
-                "Heuristique : cible suggérée {} ({}), stratégie {} — gain local attendu \
-                 {:.1} %, impact global attendu {:.2} %",
-                best.id,
-                best.fn_name,
-                best.strategy,
-                expected_local_gain(best),
-                expected_global_gain(best)
-            ),
+            rationale: rationale(best),
         };
     }
     Suggestion {
@@ -55,55 +51,63 @@ pub fn suggest(candidates: &[Candidate]) -> Suggestion {
     }
 }
 
-/// Gain local attendu : mesure réelle si disponible, sinon le milieu de la
-/// fourchette typique de la stratégie.
-fn expected_local_gain(c: &Candidate) -> f64 {
-    if let Some(measurement) = &c.measurement {
-        return measurement.local_gain_pct;
-    }
-    strategy::by_id(&c.strategy)
-        .map(|s| typical_gain_midpoint(s.typical_gain))
-        .unwrap_or(5.0)
-}
-
-/// Milieu d'une fourchette du type `"5 % – 35 %"` (ignore le texte).
-fn typical_gain_midpoint(text: &str) -> f64 {
-    let mut values = Vec::new();
-    let mut current = String::new();
-    for ch in text.chars() {
-        if ch.is_ascii_digit() || ch == '.' {
-            current.push(ch);
-        } else if !current.is_empty() {
-            if let Ok(v) = current.parse::<f64>() {
-                values.push(v);
-            }
-            current.clear();
-        }
-    }
-    if !current.is_empty() {
-        if let Ok(v) = current.parse::<f64>() {
-            values.push(v);
-        }
-    }
-    if values.is_empty() {
-        5.0
+/// Texte affiché par l'interface.
+fn rationale(c: &Candidate) -> String {
+    let share = share_pct(c);
+    let (share_label, share_unit) = if c.runtime_share_pct.is_some() {
+        ("part runtime", "%")
     } else {
-        values.iter().sum::<f64>() / values.len() as f64
+        ("indice statique", "/100")
+    };
+    match (measured_local_gain(c), measured_global_gain(c)) {
+        (Some(local), Some(global)) => format!(
+            "Heuristique : cible suggérée {} ({}), stratégie {} — gain local mesuré \
+             {:+.1} %, impact global mesuré {:.2} %",
+            c.id, c.fn_name, c.strategy, local, global
+        ),
+        (Some(local), None) => format!(
+            "Heuristique : cible suggérée {} ({}), stratégie {} — gain local mesuré \
+             {:+.1} % (impact global non calculé : part runtime inconnue)",
+            c.id, c.fn_name, c.strategy, local
+        ),
+        (None, _) => format!(
+            "Heuristique : cible suggérée {} ({}), stratégie {} — gain non mesuré \
+             ({} {:.1}{}). Lancez « Mesurer » pour trancher.",
+            c.id, c.fn_name, c.strategy, share_label, share, share_unit
+        ),
     }
 }
 
-/// Impact global attendu, en % : `gain local × part runtime / 100`.
+/// Gain local mesuré, s'il existe.
+fn measured_local_gain(c: &Candidate) -> Option<f64> {
+    c.measurement.as_ref().map(|m| m.local_gain_pct)
+}
+
+/// Impact global mesuré, s'il existe (nécessite une part de runtime connue).
+fn measured_global_gain(c: &Candidate) -> Option<f64> {
+    c.measurement.as_ref().and_then(|m| m.global_gain_pct)
+}
+
+/// Part de runtime si profilée, sinon l'indice statique (0–100).
+fn share_pct(c: &Candidate) -> f64 {
+    c.runtime_share_pct.unwrap_or(c.hotness_estimate)
+}
+
+/// Impact utilisé pour le classement.
 ///
-/// Sans part mesurée, `hotness_estimate` sert de proxy (0–100).
+/// Mesuré : gain local × part de runtime. Non mesuré : le potentiel (part de
+/// runtime / indice statique), sans inventer de gain.
 fn expected_global_gain(c: &Candidate) -> f64 {
-    let share = c.runtime_share_pct.unwrap_or(c.hotness_estimate);
-    expected_local_gain(c) * share / 100.0
+    match measured_local_gain(c) {
+        Some(local) => local * share_pct(c) / 100.0,
+        None => share_pct(c),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zeroass_core::manifest::RiskLevel;
+    use zeroass_core::manifest::{Measurement, RiskLevel};
 
     fn candidate(id: &str, hotness: f64, status: Status) -> Candidate {
         Candidate {
@@ -131,6 +135,19 @@ mod tests {
         }
     }
 
+    fn measurement(local: f64, global: Option<f64>) -> Measurement {
+        Measurement {
+            local_gain_pct: local,
+            global_gain_pct: global,
+            before_ms: 10.0,
+            after_ms: 10.0,
+            n: 30,
+            mad_pct: 1.0,
+            mde_pct: 2.0,
+            regressions: Vec::new(),
+        }
+    }
+
     #[test]
     fn suggest_without_candidates_returns_empty() {
         let s = suggest(&[]);
@@ -151,7 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn suggest_prefers_measured_share_over_static_hotness() {
+    fn suggest_prefers_profiled_share_over_static_hotness() {
         let mut statically_hot = candidate("A1", 90.0, Status::Review);
         statically_hot.runtime_share_pct = Some(1.0);
         let mut measured_warm = candidate("A2", 10.0, Status::Review);
@@ -161,8 +178,24 @@ mod tests {
     }
 
     #[test]
-    fn typical_gain_midpoint_parses_ranges() {
-        assert!((typical_gain_midpoint("5 % – 35 %") - 20.0).abs() < 1e-6);
-        assert_eq!(typical_gain_midpoint("variable"), 5.0);
+    fn suggest_prefers_a_measured_positive_gain() {
+        let mut measured = candidate("A1", 10.0, Status::Review);
+        measured.measurement = Some(measurement(50.0, Some(5.0)));
+        let unmetered = candidate("A2", 2.0, Status::Review);
+        let s = suggest(&[measured, unmetered]);
+        assert_eq!(s.candidate_id.as_deref(), Some("A1"));
+        assert!(s.rationale.contains("mesuré"));
+    }
+
+    #[test]
+    fn unmeasured_gain_is_not_fabricated() {
+        let mut c = candidate("A2", 6.0, Status::Review);
+        c.strategy = "simd_portable".into();
+        let s = suggest(&[c]);
+        assert!(s.rationale.contains("non mesuré"), "{}", s.rationale);
+        assert!(!s.rationale.contains("160"), "{}", s.rationale);
+        assert!(!s.rationale.contains("attendu"), "{}", s.rationale);
+        assert!(!s.rationale.contains("fourchette"), "{}", s.rationale);
+        assert!(s.rationale.contains("Mesurer"), "{}", s.rationale);
     }
 }

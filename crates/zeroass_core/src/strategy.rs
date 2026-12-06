@@ -197,7 +197,14 @@ pub fn propose(metrics: &SignalMetrics, lang: &str) -> (&'static Strategy, Strin
     // au plus risqué).
     let mut choices: Vec<(&'static Strategy, f64, String)> = Vec::new();
 
-    let vectorisable = m.numeric_accum > 0 || (m.arith_ops >= 2 && m.indexed >= 2);
+    let vectorisable = (m.numeric_accum > 0 || (m.arith_ops >= 2 && m.indexed >= 2))
+        // Une boucle qui alloue, construit une collection ou appelle des
+        // routines sensibles n'est pas une boucle numérique propre : le SIMD
+        // portable n'y a pas de sens, il faut d'abord mesurer ou déplacer
+        // l'allocation.
+        && m.allocs == 0
+        && m.hot == 0
+        && m.collection_build == 0;
 
     if m.allocs > 0 {
         choices.push((
@@ -286,5 +293,39 @@ mod tests {
         assert!(rust.iter().any(|s| s.id == "simd_portable"));
         let python = for_language("python");
         assert!(!python.iter().any(|s| s.id == "simd_portable"));
+    }
+
+    #[test]
+    fn simd_not_proposed_for_busy_loops() {
+        use crate::scan::SignalMetrics;
+        // Profil typique d'un dispatcher (handle_provider) : boucles, allocation,
+        // appels, constructions de collection et branches. Ce n'est pas une
+        // boucle numérique vectorisable.
+        let busy = SignalMetrics {
+            loops: 4,
+            allocs: 1,
+            hot: 2,
+            indexed: 4,
+            numeric_accum: 4,
+            collection_build: 3,
+            arith_ops: 3,
+        };
+        let (strategy, _) = propose(&busy, "rust");
+        assert_ne!(strategy.id, "simd_portable", "boucle non vectorisable");
+        assert_eq!(strategy.id, "alloc_hoist");
+    }
+
+    #[test]
+    fn simd_proposed_for_clean_numeric_loop() {
+        use crate::scan::SignalMetrics;
+        let clean = SignalMetrics {
+            loops: 1,
+            numeric_accum: 2,
+            indexed: 2,
+            arith_ops: 2,
+            ..Default::default()
+        };
+        let (strategy, _) = propose(&clean, "rust");
+        assert_eq!(strategy.id, "simd_portable");
     }
 }
